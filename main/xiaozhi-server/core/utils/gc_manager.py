@@ -71,7 +71,7 @@ class GlobalGCManager:
 
                 # 执行GC
                 await self._run_gc()
-                # 需求 ⑥ + D5：兜底清理孤儿视频文件
+                # 兜底清理孤儿视频文件（视频不再被引用后删除）
                 await self._sweep_video_orphans()
 
         except asyncio.CancelledError:
@@ -83,7 +83,7 @@ class GlobalGCManager:
             logger.bind(tag=TAG).info("GC循环任务已退出")
 
     async def _sweep_video_orphans(self):
-        """定时兜底：清理进程崩溃/超时会话残留的视频文件（D5）。"""
+        """定时兜底：清理进程崩溃/超时会话残留的视频文件。"""
         try:
             from core.utils.video.store import get_video_store
 

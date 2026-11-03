@@ -58,7 +58,7 @@ async def handleHelloMessage(conn: "ConnectionHandler", msg_json):
             conn.logger.bind(tag=TAG).debug("客户端启用了服务端AEC")
             conn.client_aec = True
 
-    # 视频能力协商（D11）：服务端开启 video.enable 才在 hello 中回应 video 能力
+    # 视频能力协商：服务端开启 video.enable 才在 hello 中回应 video 能力
     video_session = getattr(conn, "video_session", None)
     if video_session is not None and video_session.enabled:
         features_out = conn.welcome_msg.setdefault("features", {})

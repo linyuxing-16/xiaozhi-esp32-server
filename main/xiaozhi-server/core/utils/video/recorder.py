@@ -1,12 +1,12 @@
-"""录制与音画对齐（需求 ①④⑤，阶段 C）。
+"""录制与音画对齐。
 
 职责：
-- 用户说话段（④）：VAD 上升沿 -> 下降沿，JPEG 帧封装为 mp4（无音轨）；
-- 小智输出音频段（⑤）：TTS 首帧 -> TTS 结束，只有视频流（静音，D10）；
-- 时间轴原点对齐（①）：以各自区间的起点为 t=0，视频帧时间戳平移后对齐。
+- 用户说话段：VAD 上升沿 -> 下降沿，JPEG 帧封装为 mp4（无音轨）；
+- 小智输出音频段：TTS 首帧 -> TTS 结束，只有视频流（静音）；
+- 时间轴原点对齐：以各自区间的起点为 t=0，视频帧时间戳平移后对齐。
 
-音轨说明：④⑤ 都不封装音轨。④ 原文只要求"经过②处理过后的视频 + ③的文本"，
-音频信息由 ③ 的 ASR 文本承载；⑤ 原文明确"不录音"。
+音轨说明：两段都不封装音轨。音频信息由 ASR 文本承载，视频本身不需要音轨
+（小智输出段本来就要求不录音）。
 
 实现方式：把区间内的 JPEG 帧按各自时间戳写成 ffmpeg concat 列表（保留每帧真实间隔），
 再交给 ffmpeg 封装。没有 ffmpeg 时不抛异常，返回失败原因（能力探测已提前告警）。
@@ -51,7 +51,7 @@ class RecordingRequest:
     """一次录制请求。"""
 
     session_id: str
-    kind: str  # "user"（④，保留音轨） / "tts"（⑤，静音）
+    kind: str  # "user"（用户说话段） / "tts"（小智输出段，静音）
     start_ms: int
     end_ms: int
     frames: Sequence[VideoFrame] = field(default_factory=tuple)
@@ -228,8 +228,8 @@ class VideoRecorder:
             args: List[str] = ["ffmpeg", "-y", "-loglevel", "error"]
             args += ["-f", "concat", "-safe", "0", "-i", list_path]
 
-            # ④⑤ 统一不封装音轨：音频信息由 ③ 的 ASR 文本承载，
-            # 视频不需要音轨（⑤ 原文明确"不录音"，④ 原文也未要求音轨）。
+            # 两段统一不封装音轨：音频信息由 ASR 文本承载，
+            # 视频不需要音轨（小智输出段本来就要求不录音）。
             has_audio = False
 
             if self.use_h264:

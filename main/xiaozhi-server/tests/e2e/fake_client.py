@@ -1,6 +1,6 @@
-"""Python 测试客户端（阶段 H，验收 1）。
+"""Python 测试客户端（三轮端到端验收用）。
 
-模拟**客户端向服务端发送** opus 音频 + JPEG 视频帧（与修正后的验收标准 1 一致），
+模拟**客户端向服务端发送** opus 音频 + JPEG 视频帧（模拟真实设备上行），
 跑 3 个完整轮次。
 
 两种用法：
@@ -9,7 +9,7 @@
 
        python tests/e2e/fake_client.py --offline
 
-   生成模拟帧与音频，验证帧封装、区间构造与 ①-⑥ 的数据结构。
+   生成模拟帧与音频，验证帧封装、区间构造与整条视频链路的数据结构。
 
 2. 连真实服务端::
 
@@ -208,7 +208,7 @@ def offline_check(rounds: int = 3) -> int:
         )
     )
     assert result.ok, f"录制失败: {result.error}"
-    assert result.has_audio is False, "⑤ 必须无音轨"
+    assert result.has_audio is False, "小智输出段必须无音轨"
 
     pipeline = VideoPipeline(PipelineConfig(fps=10, annotate=True), output_dir=workdir)
     analysis = pipeline.analyze(frames, session_id="offline", name="check")

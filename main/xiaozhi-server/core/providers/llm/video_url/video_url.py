@@ -1,4 +1,4 @@
-"""OpenAI 兼容网关的视频 LLM 适配器（需求 ④，决策 D3/D7）。
+"""OpenAI 兼容网关的视频 LLM 适配器（video_url 内容块 + base64 内联）。
 
 能力声明 `supports_video = True`；请求体里视频以 `video_url` 内容块 + base64 内联发送。
 未配置 base_url / model_name 时降级为普通文本 LLM 并打印告警（不阻塞对话）。

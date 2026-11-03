@@ -1,4 +1,4 @@
-"""视觉分析管线（需求 ② + D15 实时调度，阶段 D）。
+"""视觉分析管线（逐帧人物/人脸/说话信息 + 实时调度）。
 
 输入：一段视频的 JPEG 帧序列（带时间戳）+ ASR/VAD 的句级区间（含声纹 id）。
 输出：
@@ -6,7 +6,7 @@
 - `frames[]` 结构化 JSON：每帧每个人物都有 bbox / person_id / speaking / detected，
   face_id 只在"露出可识别人脸"时出现（缺失即不写该 key）。
 
-实时性做法（D15）：检测降频 + 跟踪补帧 + 人脸低频 + 说话判定与画框逐帧，
+实时性做法：检测降频 + 跟踪补帧 + 人脸低频 + 说话判定与画框逐帧，
 超预算自适应加大检测间隔，永不积压（处理是顺序的，队列只按帧推进）。
 """
 from __future__ import annotations
@@ -78,7 +78,7 @@ class AnalysisResult:
     stats: dict = field(default_factory=dict)
     error: Optional[str] = None
     # 标注后的逐帧 JPEG（与 frames[] 一一对应）。短视频兜底走"抽帧发图片"时
-    # 直接复用这批标注帧，保证发给模型的是 ② 处理过的那一版；annotate=false 时为空。
+    # 直接复用这批标注帧，保证发给模型的是视觉分析处理过的那一版；annotate=false 时为空。
     annotated_frames: List["VideoFrame"] = field(default_factory=list)
 
     def to_json(self, indent: Optional[int] = 2) -> str:

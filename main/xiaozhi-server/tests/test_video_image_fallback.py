@@ -9,9 +9,9 @@
 - build_content_blocks 按 attachment["type"] 分流（video / image）；
 - 短视频走图片、长视频仍走 video_url（回归保护）；
 - 抽帧间隔与去重；
-- 图片路径已登记进 VideoStore，会话结束随 D5 一并删除；
+- 图片路径已登记进 VideoStore，会话结束时一并删除；
 - analyze=false 时回退原始帧仍可用；
-- ⑤ 索引 < ④ 索引在"图片 + 图片"组合下依然成立。
+- 小智输出段索引 < 用户说话段索引在"图片 + 图片"组合下依然成立。
 """
 from __future__ import annotations
 
@@ -228,7 +228,7 @@ def test_short_clip_with_analysis_disabled_uses_raw_frames(workdir):
 
 
 def test_short_clip_images_are_registered_and_cleaned(workdir):
-    """图片必须登记进 VideoStore，会话结束随 D5 一并删除。"""
+    """图片必须登记进 VideoStore，会话结束时一并删除。"""
     pipeline = _pipeline(workdir)
     store = VideoStore()
     session = _build_session(workdir, store, pipeline)
@@ -269,7 +269,7 @@ def test_image_fallback_can_be_disabled(workdir):
 
 # ---------------------------------------------------------------- 消息顺序
 def test_tts_index_still_before_user_with_images():
-    """⑤ 索引 < ④ 索引，在"图片 + 图片"组合下依然成立。"""
+    """小智输出段索引 < 用户说话段索引，在"图片 + 图片"组合下依然成立。"""
     dialogue = Dialogue()
     artifacts = RoundArtifacts(
         round_index=1,

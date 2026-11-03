@@ -1,6 +1,6 @@
 """运行环境能力探测。
 
-需求实现计划 §7 阶段 A：缺少 ultralytics / insightface / ffmpeg 时整体降级并明示日志。
+缺少 ultralytics / insightface / ffmpeg 时整体降级并明示日志。
 探测结果按进程缓存，避免每个连接都重复探测。
 """
 from __future__ import annotations

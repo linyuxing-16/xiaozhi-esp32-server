@@ -1,4 +1,4 @@
-"""视觉分析管线的单元测试（需求 ② + D15）。
+"""视觉分析管线的单元测试（逐帧人物/人脸/说话信息 + 实时调度）。
 
 覆盖：
 - 跟踪补帧：降频下每一帧仍有 bbox，且可用 detected 区分真检测/外推；
@@ -140,7 +140,7 @@ def test_pipeline_every_frame_has_bbox_and_detected_flag(_clean_output_dir):
     assert result.ok
     assert len(result.frames) == 12
 
-    # ② 每一帧都要有 bbox；D15 降频下用 detected 区分真检测与外推
+    # 每一帧都要有 bbox；降频下用 detected 区分真检测与外推
     for entry in result.frames:
         assert entry["persons"], "每一帧都应有人物 bbox（跟踪补帧）"
         for person in entry["persons"]:
@@ -153,7 +153,7 @@ def test_pipeline_every_frame_has_bbox_and_detected_flag(_clean_output_dir):
     assert any(detected)
     assert not all(detected), "降频下应存在跟踪外推帧（detected=false）"
 
-    # D15 判据：detected=false 帧占比 <= 2/3（检测每 3 帧一次时正好是边界，留浮点容差）
+    # 实时性判据：detected=false 帧占比 <= 2/3（检测每 3 帧一次时正好是边界，留浮点容差）
     assert result.stats["tracked_only_ratio"] <= 2.0 / 3.0 + 1e-3
 
     # person_id 全程不跳变
@@ -176,7 +176,7 @@ def test_pipeline_omits_face_id_when_not_recognizable(_clean_output_dir):
     assert result.ok
     for entry in result.frames:
         for person in entry["persons"]:
-            # ② 口径：没露出可识别人脸就不做人脸识别，face_id 字段缺失
+            # 口径：没露出可识别人脸就不做人脸识别，face_id 字段缺失
             assert "face_id" not in person
     pipeline.close()
 
@@ -242,7 +242,7 @@ def test_heuristic_speaker_marks_nobody_when_below_threshold():
 
 
 def validate_frames_schema(frames):
-    """② 的结构化 schema 校验（每帧每人物的必需字段）。"""
+    """逐帧结构化 schema 校验（每帧每人物的必需字段）。"""
     assert isinstance(frames, list)
     for entry in frames:
         assert "timestamp_ms" in entry and isinstance(entry["timestamp_ms"], int)

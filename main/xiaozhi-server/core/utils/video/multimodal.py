@@ -1,10 +1,10 @@
-"""多模态消息组装（需求 ④⑤，决策 D3，阶段 F）。
+"""多模态消息组装（用户说话段 + 小智输出段）。
 
-按 D3：视频**原样**以 `video_url` 内容块 + base64 内联交给 OpenAI 兼容网关：
+视频**原样**以 `video_url` 内容块 + base64 内联交给 OpenAI 兼容网关：
 
     {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,<...>"}}
 
-不设体积上限、不截断、不降码率（D14 已删除 20MB 保护）。
+不设体积上限、不截断、不降码率。
 base64 按块拼接，避免同时持有"原始 + 完整 base64"两份大对象造成内存峰值翻倍。
 """
 from __future__ import annotations
@@ -73,7 +73,7 @@ def video_data_url(path: str, mime: Optional[str] = None) -> str:
 
 
 def video_url_block(path: str, mime: Optional[str] = None) -> Dict[str, Any]:
-    """构造 OpenAI 兼容网关的 video_url 内容块（D3：原样内联）。"""
+    """构造 OpenAI 兼容网关的 video_url 内容块（原样内联）。"""
     return {"type": "video_url", "video_url": {"url": video_data_url(path, mime)}}
 
 
@@ -97,7 +97,7 @@ def text_block(text: str) -> Dict[str, Any]:
 
 
 def analysis_to_text(attachments: Sequence[dict]) -> str:
-    """把 ② 的结构化结果压成一段可供 LLM 阅读的文本（不替代视频本身）。"""
+    """把逐帧结构化结果压成一段可供 LLM 阅读的文本（不替代视频本身）。"""
     lines: List[str] = []
     for attachment in attachments:
         if not isinstance(attachment, dict):
@@ -139,9 +139,9 @@ def analysis_to_text(attachments: Sequence[dict]) -> str:
 def build_content_blocks(text: str, attachments: Sequence[dict]) -> List[Dict[str, Any]]:
     """把一条消息组装成 OpenAI 兼容的 content 数组。
 
-    顺序：文本块在前，然后按 attachments 顺序插入媒体块（调用方保证 ⑤ 在 ④ 之前）。
+    顺序：文本块在前，然后按 attachments 顺序插入媒体块（调用方保证小智输出段在用户说话段之前）。
     附件类型分流（attachment["type"]）：
-    - "video"：video_url 内容块 + base64 内联（D3，原样发送）；
+    - "video"：video_url 内容块 + base64 内联（原样发送）；
     - "image"：image_url 内容块（短视频兜底：<0.5s 的 mp4 会被上游 400 拒绝，
       改为每 0.1s 抽一帧发图片）。
     """

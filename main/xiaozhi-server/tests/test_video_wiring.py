@@ -1,4 +1,4 @@
-"""服务端视频链路接线测试（阶段 A/C/F 的集成点）。
+"""服务端视频链路接线测试（二进制通道 / 录制 / 多模态消息组装的集成点）。
 
 覆盖：
 - `connection` / 各 handle 模块可正常导入（不漏依赖、不改旧行为）；
@@ -166,7 +166,7 @@ async def test_hello_has_no_video_feature_when_disabled():
 
 
 def test_put_round_messages_orders_tts_before_user():
-    """⑤ 的索引必须严格小于 ④（生产函数校验）。"""
+    """小智输出段消息的索引必须严格小于用户说话段消息（生产函数校验）。"""
     from core.utils.dialogue import Dialogue
     from core.utils.video.round import TTS_MESSAGE_TEXT, put_round_messages
     from core.utils.video.session import RoundArtifacts

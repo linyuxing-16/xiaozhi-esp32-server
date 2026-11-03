@@ -1,10 +1,9 @@
-"""单连接视频会话编排（阶段 A/C/D/F/G 的接线层）。
+"""单连接视频会话编排（接线层）。
 
-把"设备推来的 JPEG 帧 + 服务端解出的 PCM"按需求切成两段：
-- 用户说话段（需求 ④）：VAD 上升沿 -> 下降沿；保留音轨是既有行为，
-  ④ 原文未规定音轨（⑤ 才明确"不录音"）；
-- 小智输出音频段（需求 ⑤）：TTS 起 -> TTS 止，静音（D10）；
-两段都过视觉分析（需求 ②），并在下一轮对话前组装成消息附件。
+把"设备推来的 JPEG 帧 + 服务端解出的 PCM"切成两段：
+- 用户说话段：VAD 上升沿 -> 下降沿；
+- 小智输出音频段：TTS 起 -> TTS 止（这一时段不录音，产物为静音视频）；
+两段都过视觉分析，并在下一轮对话前组装成消息附件。
 
 设计要点：
 - 全流程同步执行，由 `ConnectionHandler.chat` 的线程池线程调用，不阻塞事件循环；
@@ -76,7 +75,7 @@ class RoundArtifacts:
     def media_attachments(
         kind: str, video: Optional[str], images: Sequence[str], analysis: Optional[dict]
     ) -> List[dict]:
-        """一段（④ 或 ⑤）的附件：有图片就发图片，否则发视频。"""
+        """一段（用户说话段或小智输出段）的附件：有图片就发图片，否则发视频。"""
         if images:
             return [
                 {"type": "image", "kind": kind, "path": path, "analysis": analysis}
@@ -89,7 +88,7 @@ class RoundArtifacts:
         return []
 
     def attachments(self) -> List[dict]:
-        """组装成 Message.attachments（⑤ 在前、④ 在后，与消息列表顺序一致）。"""
+        """组装成 Message.attachments（小智输出段在前、用户说话段在后，与消息列表顺序一致）。"""
         result: List[dict] = []
         result.extend(
             self.media_attachments(
@@ -272,7 +271,7 @@ class VideoSession:
         if tts_span is not None:
             tts_span = (tts_span[0], min(tts_span[1], tts_span[0] + self.max_segment_ms))
 
-        # 需求 ①：ASR 的句级时间相对音频起点，需要平移到视频帧的同一时间原点（用户说话段起点）
+        # 时间轴对齐：ASR 的句级时间相对音频起点，需要平移到视频帧的同一时间原点（用户说话段起点）
         segments: List[SpeechSegment] = []
         if asr_result is not None and user_span is not None:
             offset = int(user_span[0])
@@ -300,7 +299,7 @@ class VideoSession:
             artifacts.notes.append("用户说话段没有视频帧，仅保留音频与 ASR 结果")
 
         if tts_span is not None and frames:
-            # ⑤ 是设备输出音频的时段：画面里没有人"在说话"，因此不传句级区间（全部标否）
+            # 小智输出段是设备输出音频的时段：画面里没有人"在说话"，因此不传句级区间（全部标否）
             (
                 artifacts.tts_video,
                 artifacts.tts_images,
@@ -339,7 +338,7 @@ class VideoSession:
         annotated_path: Optional[str] = None
         annotated_frames: List[VideoFrame] = []
 
-        # 需求 ②④⑤：先跑分析拿到"经过②处理的视频"（画了 person_id / face_id /
+        # 先跑视觉分析拿到"处理过的视频"（画了 person_id / face_id /
         # 是否说话的标注视频），发给 LLM 的应当是这一版，而不是未处理的原始帧。
         if self.analyze:
             try:
@@ -367,7 +366,7 @@ class VideoSession:
                             self.round_index,
                             "annotated",
                         )
-                    # ② 的逐帧结构化 JSON 落盘，便于验收逐帧核对
+                    # 逐帧结构化 JSON 落盘，便于验收逐帧核对
                     frames_path = self._save_frames_json(analysis, kind)
                     if frames_path:
                         analysis["frames_json"] = frames_path
@@ -390,8 +389,8 @@ class VideoSession:
 
         video_path: Optional[str] = None
         if annotated_path:
-            # ④⑤ 统一使用无音轨的标注视频：音频信息已由 ③ 的 ASR 文本承载，
-            # 视频本身不需要音轨（⑤ 原文也明确"不录音"）。
+            # 两段统一使用无音轨的标注视频：音频信息已由 ASR 文本承载，
+            # 视频本身不需要音轨（小智输出段本来就要求不录音）。
             video_path = annotated_path
 
         # 兜底：分析关闭 / 分析失败 / 封装失败时，退回原始帧录制
@@ -447,7 +446,7 @@ class VideoSession:
     ) -> List[str]:
         """短视频兜底：按 image_fallback_interval_ms 抽帧落盘为 JPEG。
 
-        优先用标注帧（与"发给模型的是 ② 处理过的那一版"口径一致），
+        优先用标注帧（与"发给模型的是视觉分析处理过的那一版"口径一致），
         分析关闭/分析失败时回退到原始帧。任何一张写盘失败都只跳过该张。
         """
         source = list(annotated_frames) if annotated_frames else list(window)
@@ -496,7 +495,7 @@ class VideoSession:
     def _register_media(
         self, kind: str, video_path: Optional[str], image_paths: Sequence[str]
     ) -> None:
-        """把本轮产物登记进 VideoStore，会话结束时由 D5 统一删除。"""
+        """把本轮产物登记进 VideoStore，会话结束时统一删除。"""
         if video_path:
             self.store.register(video_path, self.session_id, self.round_index, kind)
         for path in image_paths or ():
@@ -546,7 +545,7 @@ class VideoSession:
 
     # ------------------------------------------------------------ 清理
     def close(self) -> List[str]:
-        """会话结束：按 D5 删除本会话全部视频。
+        """会话结束：删除本会话全部视频。
 
         说明：逐帧结构化 JSON（`*_frames.json`）是分析产物、不是视频，
         会话结束后不删除（验收需要留档核对）；如需清理请用 video.output_dir 整体删除。

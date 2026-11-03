@@ -21,7 +21,7 @@ class Message:
         self.tool_calls = tool_calls
         self.tool_call_id = tool_call_id
         self.is_temporary = is_temporary  # 标记临时消息（如工具调用提醒）
-        # 多模态附件（需求 ④⑤）：形如
+        # 多模态附件（用户说话段 + 小智输出段）：形如
         # {"type": "video", "kind": "user"|"tts", "path": "...", "analysis": {...}}
         self.attachments = attachments or []
 
@@ -49,7 +49,7 @@ class Dialogue:
                 }
             )
         elif getattr(m, "attachments", None):
-            # 需求 ④⑤：有视频附件时输出 OpenAI 兼容的 content 数组
+            # 有视频附件时输出 OpenAI 兼容的 content 数组
             from core.utils.video.multimodal import build_content_blocks
 
             dialogue.append(

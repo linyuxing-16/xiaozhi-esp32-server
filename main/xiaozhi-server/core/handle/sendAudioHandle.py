@@ -42,7 +42,7 @@ async def sendAudioMessage(conn: "ConnectionHandler", sentenceType, audios, text
             # 新句子或流控器未初始化，立即发送
             await send_tts_message(conn, "sentence_start", text)
 
-    # 需求 ⑤（D10）：设备输出音频时段单独录像（静音）
+    # 设备输出音频时段单独录像（静音）
     if sentenceType == SentenceType.FIRST:
         _video_tts_start(conn)
 
@@ -312,7 +312,7 @@ async def send_tts_message(conn: "ConnectionHandler", state, text=None):
     """发送 TTS 状态消息"""
     if text is None and state == "sentence_start":
         return
-    # 需求 ⑤（D10）：设备开始输出音频 -> 开始录像区间；播放结束 -> 关闭区间
+    # 设备开始输出音频 -> 开始录像区间；播放结束 -> 关闭区间
     if state == "start":
         _video_tts_start(conn)
     elif state == "stop":

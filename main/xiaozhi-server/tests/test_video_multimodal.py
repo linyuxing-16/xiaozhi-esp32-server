@@ -1,9 +1,9 @@
-"""多模态消息组装测试（需求 ④⑤，D3/D7）。
+"""多模态消息组装测试（用户说话段 + 小智输出段，视频以 video_url 内联发送）。
 
 覆盖：
 - Message.attachments -> get_llm_dialogue() 输出 content 数组（video_url + text）；
 - base64 内联格式与 mime；
-- ⑤ 索引 < ④ 索引的顺序断言；
+- 小智输出段消息索引 < 用户说话段消息索引的顺序断言；
 - MockVideoLLM 收到 messages 原文并可断言。
 """
 from __future__ import annotations
@@ -92,7 +92,7 @@ def test_tts_message_index_before_user_message(videofile):
     messages = dialogue.get_llm_dialogue()
     user_messages = [m for m in messages if m["role"] == "user"]
     assert len(user_messages) == 2
-    # ⑤ 在消息列表中的索引严格小于 ④
+    # 小智输出段在消息列表中的索引严格小于用户说话段
     assert messages.index(user_messages[0]) < messages.index(user_messages[1])
 
 

@@ -145,7 +145,7 @@ class ConnectionHandler:
         # 为每个连接单独管理声纹识别
         self.voiceprint_provider = None
 
-        # 视频会话（需求 ①-⑥，D1-D15）；配置未开启时是空实现
+        # 视频会话（录制 / 视觉分析 / 多模态消息 / 生命周期清理）；配置未开启时是空实现
         self.video_session = None
         self.video_round: RoundArtifacts | None = None
         self.video_asr_result = None
@@ -220,7 +220,7 @@ class ConnectionHandler:
         return text.startswith("你的") or "placeholder" in text.lower()
 
     def _apply_video_provider_config(self, video_config: dict):
-        """把 video.provider 的网关信息回填到 LLM.VideoLLM（D3/D7）。
+        """把 video.provider 的网关信息回填到 LLM.VideoLLM（OpenAI 兼容网关）。
 
         这样只要在 video.provider 里填一次 base_url/model_name/api_key，
         selected_module.LLM 设为 VideoLLM 就能直接生效。
@@ -428,7 +428,7 @@ class ConnectionHandler:
         if isinstance(message, str):
             await handleTextMessage(self, message)
         elif isinstance(message, bytes):
-            # 视频帧走独立二进制通道（D11，首字节 type=2），与 opus 音频分流
+            # 视频帧走独立二进制通道（首字节 type=2），与 opus 音频分流
             if self.video_session is not None and self.video_session.push_frame_bytes(message):
                 return
 
@@ -1127,7 +1127,7 @@ class ConnectionHandler:
         if depth == 0:
             current_sentence_id = str(uuid.uuid4().hex)
             self.sentence_id = current_sentence_id  # 更新共享属性
-            # 需求 ④⑤：把本轮视频拼进消息字典（⑤ 在 ④ 之前，索引严格更小）
+            # 把本轮视频拼进消息字典（小智输出段在用户说话段之前，索引严格更小）
             self._put_user_message_with_video(query)
             self.tts.tts_text_queue.put(
                 TTSMessageDTO(
@@ -1650,10 +1650,10 @@ class ConnectionHandler:
         return str(video_path)
 
     def _put_user_message_with_video(self, query):
-        """写用户消息；有视频时拆成两条（⑤ 在前、④ 在后）。
+        """写用户消息；有视频时拆成两条（小智输出段在前、用户说话段在后）。
 
-        需求 ⑤ 要求"⑤ 的消息在消息列表中的索引号小于 ④"，因此必须先 put ⑤。
-        两条都是 user 角色（作为模型的多模态上下文），⑤ 的文本带明确标注。
+        小智输出段的消息在消息列表中的索引号必须小于用户说话段，因此必须先 put 小智输出段。
+        两条都是 user 角色（作为模型的多模态上下文），小智输出段的文本带明确标注。
         """
         artifacts = self._build_video_round()
         put_round_messages(self.dialogue, query, artifacts)
@@ -1716,7 +1716,7 @@ class ConnectionHandler:
                         f"清理工具处理器时出错: {cleanup_error}"
                     )
 
-            # 需求 ⑥（D5）：会话结束统一删除本会话全部视频
+            # 会话结束统一删除本会话全部视频（视频不再被引用后删除）
             if getattr(self, "video_session", None) is not None:
                 try:
                     removed = self.video_session.close()

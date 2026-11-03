@@ -1,4 +1,4 @@
-"""ASR 结果归一化（需求 ③，决策 D13，阶段 E）。
+"""ASR 结果归一化（句子编号 / 内容 / 声纹 id / 时间区间）。
 
 统一输出结构（一句一个区间）：
 
@@ -66,7 +66,7 @@ def normalize_voiceprint(value: Any) -> Optional[str]:
 
 @dataclass
 class Sentence:
-    """③ 的一句话。"""
+    """归一化后的一句话。"""
 
     index: int
     text: str
@@ -99,7 +99,7 @@ class AsrResult:
         }
 
     def to_yaml(self) -> str:
-        """渲染为需求 ③ 的 YAML 交付样例格式（不依赖第三方库）。"""
+        """渲染为约定的 YAML 交付样例格式（不依赖第三方库）。"""
         lines: List[str] = ["sentences:"]
         for sentence in self.sentences:
             lines.append(f"  - index: {sentence.index}")
@@ -202,7 +202,7 @@ def normalize_asr_result(
     voiceprint_id: Optional[str] = None,
     supports_sentence_timestamp: bool = False,
 ) -> AsrResult:
-    """把各供应商的 ASR 返回统一成 ③ 的结构。
+    """把各供应商的 ASR 返回统一成同一套句子结构。
 
     支持三种返回形态：
     1. 纯文本 "你好。今天天气不错。"；
@@ -286,7 +286,7 @@ def normalize_asr_result(
 def save_asr_result(
     result: AsrResult, output_dir: str, session_id: str, round_index: int
 ) -> Dict[str, str]:
-    """落盘 ③ 的交付产物：内部 JSON + 对外 YAML。返回两个路径。"""
+    """落盘 ASR 归一化的交付产物：内部 JSON + 对外 YAML。返回两个路径。"""
     import json
     import os
 

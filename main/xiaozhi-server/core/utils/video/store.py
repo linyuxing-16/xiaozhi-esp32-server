@@ -1,6 +1,6 @@
-"""视频生命周期（需求 ⑥ + 决策 D5，阶段 G）。
+"""视频生命周期（不再被引用后删除）。
 
-D5：整个会话结束才删除。所以：
+口径：整个会话结束才删除。所以：
 - 每个视频文件登记 path / refcount / 会话 id / 创建时间；
 - 会话 `close` 时统一清理该会话的全部视频；
 - 定时兜底扫描孤儿文件（进程崩溃残留、超时会话残留）；
@@ -28,7 +28,7 @@ class VideoEntry:
     path: str
     session_id: str
     round_index: int = 0
-    kind: str = "user"  # user（④） / tts（⑤） / annotated（②）
+    kind: str = "user"  # user（用户说话段） / tts（小智输出段） / annotated（标注视频）
     created_at: float = field(default_factory=time.time)
     refcount: int = 1
 
@@ -128,7 +128,7 @@ class VideoStore:
         return removed
 
     def close_session(self, session_id: str) -> List[str]:
-        """会话结束：删除该会话全部视频（D5）。"""
+        """会话结束：删除该会话全部视频。"""
         with self._lock:
             entries = [
                 entry for entry in self._entries.values() if entry.session_id == session_id
@@ -141,12 +141,12 @@ class VideoStore:
             if _remove_file(entry.path):
                 removed.append(entry.path)
         logger.bind(tag=TAG).info(
-            f"[video] 会话 {session_id} 结束，清理视频 {len(removed)}/{len(entries)} 个（D5）"
+            f"[video] 会话 {session_id} 结束，清理视频 {len(removed)}/{len(entries)} 个"
         )
         return removed
 
     def sweep_orphans(self, now: Optional[float] = None) -> List[str]:
-        """兜底清理（D5）：文件已消失、会话长期无活动、或已超 TTL 的登记项。"""
+        """兜底清理：文件已消失、会话长期无活动、或已超 TTL 的登记项。"""
         now = now or time.time()
         with self._lock:
             stale: List[VideoEntry] = []

@@ -1,4 +1,4 @@
-"""测试用 ASR 提供商（阶段 H）：返回带句级时间戳 + 声纹 id 的预定句子。"""
+"""测试用 ASR 提供商：返回带句级时间戳 + 声纹 id 的预定句子。"""
 
 from __future__ import annotations
 
@@ -15,9 +15,9 @@ logger = setup_logging()
 
 
 class ASRProvider(ASRProviderBase):
-    """返回预定句子，供验收脚本核对 ③ 的归一化结构。
+    """返回预定句子，供验收脚本核对 ASR 归一化结构。
 
-    supports_sentence_timestamp = True：供应商自带句级时间戳（D13 的 asr 分支）。
+    supports_sentence_timestamp = True：供应商自带句级时间戳，时间来源标记为 asr。
     """
 
     supports_sentence_timestamp = True
@@ -36,7 +36,7 @@ class ASRProvider(ASRProviderBase):
             reply = self.replies[self._cursor % len(self.replies)]
             self._cursor += 1
             return reply
-        # 同时给 content（交给 LLM 的正文）与 sentences（③ 的归一化数据）
+        # 同时给 content（交给 LLM 的正文）与 sentences（归一化后的句子数据）
         return {
             "content": "你好，今天天气怎么样。我想出去走走。",
             "sentences": [

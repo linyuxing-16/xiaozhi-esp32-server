@@ -84,7 +84,7 @@ def parse_asr_timestamp_items(raw_text) -> list:
 
 
 def _normalize_asr_for_video(conn, raw_text, pcm_bytes: bytes, speaker_name):
-    """把 ASR 结果归一化并保存到 conn，供视频轮次组装消息（需求 ③④）。"""
+    """把 ASR 结果归一化并保存到 conn，供视频轮次组装消息。"""
     video_session = getattr(conn, "video_session", None)
     try:
         from core.utils.asr_result import normalize_asr_result
@@ -123,7 +123,7 @@ def _normalize_asr_for_video(conn, raw_text, pcm_bytes: bytes, speaker_name):
                     video_session.round_index + 1,
                 )
                 logger.bind(tag=TAG).info(
-                    f"③ ASR 归一化结果已保存: {paths['yaml']}（{len(result.sentences)} 句）"
+                    f"ASR 归一化结果已保存: {paths['yaml']}（{len(result.sentences)} 句）"
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.bind(tag=TAG).warning(f"ASR 归一化结果保存失败: {exc}")
@@ -188,7 +188,7 @@ class ASRProviderBase(ABC):
 
             # 自动模式下通过VAD检测到语音停止时触发识别
             if conn.asr.interface_type != InterfaceType.STREAM and conn.client_voice_stop:
-                # 视频会话：VAD 下降沿，关闭用户说话区间（需求 ①④）
+                # 视频会话：VAD 下降沿，关闭用户说话区间
                 _notify_video_speech_stop(conn)
                 # 直接使用asr_audio中的PCM数据
                 pcm_bytes = b"".join(conn.asr_audio)
@@ -283,7 +283,7 @@ class ASRProviderBase(ABC):
             if text_len > 0:
                 audio_snapshot = asr_audio_task.copy()
                 enqueue_asr_report(conn, enhanced_text, audio_snapshot)
-                # 需求 ③：把 ASR 结果归一化为 编号/内容/声纹id/时间[xx,xx]（D13）
+                # 把 ASR 结果归一化为 编号/内容/声纹id/时间[xx,xx]
                 _normalize_asr_for_video(conn, raw_text, combined_pcm_data, speaker_name)
                 # 使用自定义模块进行上报
                 await startToChat(conn, enhanced_text)

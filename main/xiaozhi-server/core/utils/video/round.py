@@ -1,7 +1,7 @@
-"""把"一轮视频"组装进对话历史（需求 ④⑤ 的顺序保证）。
+"""把"一轮视频"组装进对话历史（保证两段视频的消息顺序）。
 
 抽成独立纯函数，便于在不依赖 `ConnectionHandler`（其导入链依赖 mcp/opuslib）
-的环境下测试"⑤ 的索引 < ④ 的索引"这条硬要求。
+的环境下测试"小智输出段索引 < 用户说话段索引"这条硬要求。
 """
 from __future__ import annotations
 
@@ -24,8 +24,8 @@ def put_round_messages(
 ) -> None:
     """写入本轮消息。
 
-    需求 ⑤：⑤（设备输出音频段）的消息在消息列表中的索引必须小于 ④（用户说话段）。
-    因此先 put ⑤，再 put ④。两条都是 user 角色，代表模型要看的画面上下文。
+    小智输出段（设备输出音频时段）的消息在消息列表中的索引必须小于用户说话段。
+    因此先 put 小智输出段，再 put 用户说话段。两条都是 user 角色，代表模型要看的画面上下文。
     没有视频（也没有短视频兜底图片）时退化为单条普通 user 消息。
     """
     if artifacts is None or not artifacts.has_video:
@@ -33,7 +33,7 @@ def put_round_messages(
         return
 
     # 短视频兜底时 attachments() 给的是 image 块，长视频是 video 块，这里不区分；
-    # ⑤ 必须先写入，其索引才能严格小于 ④（需求 ⑤）。
+    # 小智输出段必须先写入，其索引才能严格小于用户说话段。
     if artifacts.tts_video or artifacts.tts_images:
         dialogue.put(
             Message(

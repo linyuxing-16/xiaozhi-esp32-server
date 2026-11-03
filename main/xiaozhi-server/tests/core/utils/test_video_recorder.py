@@ -1,8 +1,8 @@
-"""录制与音画对齐测试（需求 ①④⑤）。
+"""录制与音画对齐测试（用户说话段、小智输出段、时间轴原点对齐）。
 
 关键断言：
-- ④ 用户说话段产物有音轨；
-- ⑤ 小智输出音频段产物**无音轨**（ffprobe 校验 stream 数）；
+- 用户说话段产物无音轨（音频信息由 ASR 文本承载）；
+- 小智输出音频段产物**无音轨**（ffprobe 校验 stream 数）；
 - 时间轴原点对齐：视频首帧与音频起点同为 t=0。
 """
 from __future__ import annotations
@@ -79,7 +79,7 @@ def test_collect_pcm_crops_to_range():
 
 
 def test_user_recording_has_no_audio_track(workdir):
-    """④ 也不封装音轨：音频信息由 ③ 的 ASR 文本承载。"""
+    """用户说话段也不封装音轨：音频信息由 ASR 文本承载。"""
     recorder = VideoRecorder(workdir, fps=10)
     request = RecordingRequest(
         session_id="sess_user",
@@ -87,14 +87,14 @@ def test_user_recording_has_no_audio_track(workdir):
         start_ms=0,
         end_ms=1900,
         frames=_make_frames(20),
-        pcm_frames=[PcmFrame(0, _pcm(2000))],  # 即便传了 PCM，④ 也不封装音轨
+        pcm_frames=[PcmFrame(0, _pcm(2000))],  # 即便传了 PCM，用户说话段也不封装音轨
     )
     result = recorder.render(request)
     if not result.ok:
         pytest.skip(f"ffmpeg 不可用: {result.error}")
     assert result.has_audio is False
     streams = ffprobe_streams(result.path)
-    assert streams == ["video"], f"④ 必须只有视频流，实际: {streams}"
+    assert streams == ["video"], f"用户说话段必须只有视频流，实际: {streams}"
 
 
 def test_tts_recording_is_silent(workdir):
@@ -105,14 +105,14 @@ def test_tts_recording_is_silent(workdir):
         start_ms=0,
         end_ms=1900,
         frames=_make_frames(20),
-        pcm_frames=[PcmFrame(0, _pcm(2000))],  # 即便传了 PCM，⑤ 也必须静音
+        pcm_frames=[PcmFrame(0, _pcm(2000))],  # 即便传了 PCM，小智输出段也必须静音
     )
     result = recorder.render(request)
     if not result.ok:
         pytest.skip(f"ffmpeg 不可用: {result.error}")
     assert result.has_audio is False
     streams = ffprobe_streams(result.path)
-    assert streams == ["video"], f"⑤ 必须只有视频流，实际: {streams}"
+    assert streams == ["video"], f"小智输出段必须只有视频流，实际: {streams}"
 
 
 def test_recording_without_frames_fails_gracefully(workdir):

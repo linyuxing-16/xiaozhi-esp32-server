@@ -1,20 +1,20 @@
-"""三轮端到端验收（阶段 H，对应需求 ①-⑥ 与验收标准 1）。
+"""三轮端到端验收（用测试 LLM / ASR 提供商跑 3 个完整轮次）。
 
 用 Python 测试客户端模拟**客户端向服务端发送** opus 音频 + JPEG 视频帧，
-跑 3 个完整轮次，逐条核对需求原文的断言：
+跑 3 个完整轮次，逐条核对下列断言：
 
-| 断言                                                        | 对应需求 |
-| ----------------------------------------------------------- | -------- |
-| 每轮 messages 中 ⑤ 的索引 < ④ 的索引（消息列表位置）         | ⑤        |
-| ④ 的消息字典同时含 video_url 视频块与 ③ 归一化文本            | ④        |
-| ⑤ 的视频无音轨（ffprobe 校验 stream 数）                     | ⑤        |
-| ② 结构化 JSON 每帧含 person_id / face_id(可缺失) / speaking / bbox | ②  |
-| 未露出可识别人脸的人物 face_id 字段确实缺失                  | ②        |
-| 同一人物单段内 person_id 不变；同一人两段视频 face_id 相同    | ②        |
-| ③ 句子输出含 编号/内容/声纹id/时间[xx,xx] 且可渲染 YAML       | ③        |
-| 会话结束后视频目录为空（D5）                                 | ⑥        |
-| 实时性：逐帧平均耗时 <= 33ms，队列无积压                      | D15      |
-| 降频下每帧仍有 bbox，detected=false 帧有跟踪外推              | ② + D15  |
+| 断言 |
+| ---- |
+| 每轮 messages 中小智输出段消息的索引 < 用户说话段消息的索引（消息列表位置） |
+| 用户说话段的消息字典同时含 video_url 视频块与 ASR 归一化文本 |
+| 小智输出段的视频无音轨（ffprobe 校验 stream 数） |
+| 结构化 JSON 每帧含 person_id / face_id(可缺失) / speaking / bbox |
+| 未露出可识别人脸的人物 face_id 字段确实缺失 |
+| 同一人物单段内 person_id 不变；同一人两段视频 face_id 相同 |
+| ASR 句子输出含 编号/内容/声纹id/时间[xx,xx] 且可渲染 YAML |
+| 会话结束后视频目录为空（视频不再被引用后删除） |
+| 实时性：逐帧平均耗时 <= 33ms，队列无积压 |
+| 降频下每帧仍有 bbox，detected=false 帧有跟踪外推 |
 
 本文件不启动真实 WebSocket 服务端：它用与真实链路相同的模块（ConnectionHandler
 以外的同一批 utils）跑通"帧入 -> 录制 -> 分析 -> 消息组装 -> 清理"的完整数据通路，
@@ -171,23 +171,23 @@ def test_three_rounds_end_to_end(workdir):
         artifacts = session.build_round(asr_result)
         all_rounds.append(artifacts)
 
-    # ---------------- 断言：每轮都有 ④ 与 ⑤ 的视频 ----------------
+    # ---------------- 断言：每轮都有用户说话段与小智输出段的视频 ----------------
     for artifacts in all_rounds:
-        assert artifacts.user_video, "④ 用户说话段应有视频"
-        assert artifacts.tts_video, "⑤ 小智输出段应有视频"
+        assert artifacts.user_video, "用户说话段应有视频"
+        assert artifacts.tts_video, "小智输出段应有视频"
         assert os.path.exists(artifacts.user_video)
         assert os.path.exists(artifacts.tts_video)
 
-    # ---------------- 断言：④⑤ 均无音轨（ffprobe） ----------------
+    # ---------------- 断言：两段视频均无音轨（ffprobe） ----------------
     for artifacts in all_rounds:
         streams = ffprobe_streams(artifacts.tts_video)
         if not streams:
             pytest.skip("ffprobe 不可用，跳过音轨校验")
-        assert streams == ["video"], f"⑤ 必须只有视频流，实际 {streams}"
+        assert streams == ["video"], f"小智输出段必须只有视频流，实际 {streams}"
         user_streams = ffprobe_streams(artifacts.user_video)
-        assert user_streams == ["video"], f"④ 也必须只有视频流，实际 {user_streams}"
+        assert user_streams == ["video"], f"用户说话段也必须只有视频流，实际 {user_streams}"
 
-    # ---------------- 断言：② 结构化 JSON 字段与 face_id 一致性 ----------------
+    # ---------------- 断言：结构化 JSON 字段与 face_id 一致性 ----------------
     face_ids = set()
     for artifacts in all_rounds:
         for analysis in (artifacts.user_analysis, artifacts.tts_analysis):
@@ -213,7 +213,7 @@ def test_three_rounds_end_to_end(workdir):
     # 同一人在两段视频中 face_id 相同
     assert face_ids == {"face_shared_1"}
 
-    # ---------------- 断言：③ 结构 + YAML ----------------
+    # ---------------- 断言：ASR 归一化结构 + YAML ----------------
     asr_dict = all_rounds[0].asr
     sentence = asr_dict["sentences"][0]
     assert set(sentence) == {"index", "text", "voiceprint_id", "time", "time_source"}
@@ -231,14 +231,14 @@ def test_three_rounds_end_to_end(workdir):
     yaml_text = open(yaml_paths["yaml"], encoding="utf-8").read()
     assert "time: [0, 900]" in yaml_text
 
-    # ---------------- 断言：D15 实时性与跟踪补帧 ----------------
+    # ---------------- 断言：实时性与跟踪补帧 ----------------
     for artifacts in all_rounds:
         stats = artifacts.user_analysis["stats"]
         assert stats["avg_ms"] <= 33, f"逐帧平均耗时超预算: {stats}"
         assert stats["realtime"] is True
         assert stats["tracked_only_ratio"] <= 2.0 / 3.0 + 1e-3
 
-    # ---------------- 断言：消息列表里 ⑤ 索引 < ④ 索引 ----------------
+    # ---------------- 断言：消息列表里小智输出段索引 < 用户说话段索引 ----------------
     from core.utils.video.round import put_round_messages
 
     dialogue = Dialogue()
@@ -259,11 +259,11 @@ def test_three_rounds_end_to_end(workdir):
         assert len(video_blocks) == 1
         assert video_blocks[0]["video_url"]["url"].startswith("data:video/mp4;base64,")
         text_blocks = [b for b in user_message["content"] if b.get("type") == "text"]
-        assert any("用户说的话" in b["text"] for b in text_blocks), "④ 应同时含文本"
+        assert any("用户说的话" in b["text"] for b in text_blocks), "用户说话段应同时含文本"
         tts_blocks = [b for b in tts_message["content"] if b.get("type") == "video_url"]
-        assert len(tts_blocks) == 1, "⑤ 也应是 video_url 内容块"
+        assert len(tts_blocks) == 1, "小智输出段也应是 video_url 内容块"
 
-    # ---------------- 断言：会话结束视频目录为空（D5） ----------------
+    # ---------------- 断言：会话结束视频目录为空（视频不再被引用后删除） ----------------
     session_videos = [a.user_video for a in all_rounds] + [a.tts_video for a in all_rounds]
     annotated = [
         analysis["video"]
@@ -275,13 +275,13 @@ def test_three_rounds_end_to_end(workdir):
     for path in session_videos:
         assert not os.path.exists(path), f"会话结束后视频应删除: {path}"
     assert removed, "应报告清理的文件"
-    # 标注视频同样登记并随会话删除（⑥ 的统一清理口径）
+    # 标注视频同样登记并随会话删除（统一清理口径）
     for path in annotated:
         assert not os.path.exists(path), f"会话结束后标注视频也应删除: {path}"
     remaining = [name for name in os.listdir(workdir) if name.endswith(".mp4")]
     assert remaining == [], f"会话结束后不应残留 mp4: {remaining}"
 
-    # ② 逐帧结构化 JSON 留档（分析产物，不属于视频，会话结束不删）
+    # 逐帧结构化 JSON 留档（分析产物，不属于视频，会话结束不删）
     frames_json = [
         analysis["frames_json"]
         for artifacts in all_rounds

@@ -17,7 +17,7 @@ TAG = __name__
 async def handleAudioMessage(conn: "ConnectionHandler", pcm_frame):
     # 当前片段是否有人说话
     have_voice = conn.vad.is_vad(conn, pcm_frame)
-    # 视频会话：记录 PCM 与用户说话区间（需求 ①④）
+    # 视频会话：记录 PCM 与用户说话区间（VAD 起止）
     _track_video_audio(conn, pcm_frame, have_voice)
     # 如果设备刚刚被唤醒，短暂忽略VAD检测
     if hasattr(conn, "just_woken_up") and conn.just_woken_up:

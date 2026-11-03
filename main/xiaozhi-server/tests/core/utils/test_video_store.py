@@ -1,4 +1,4 @@
-"""视频生命周期测试（需求 ⑥ + D5）。
+"""视频生命周期测试（不再被引用后删除、会话结束统一清理）。
 
 口径：整个会话结束才删除（retention_rounds=0）；
 设为 N 时只保留最近 N 轮；孤儿文件由兜底扫描清理。
@@ -40,7 +40,7 @@ def test_session_keeps_all_videos_until_close(workdir):
             store.register(path, "sess_a", round_index, kind)
             paths.append(path)
 
-    # 3 轮之后会话内文件全在（D5）
+    # 3 轮之后会话内文件全在（整个会话结束才删除）
     assert all(os.path.exists(p) for p in paths)
     assert len(store.list_session("sess_a")) == 6
 

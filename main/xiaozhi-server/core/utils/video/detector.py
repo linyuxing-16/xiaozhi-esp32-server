@@ -1,4 +1,4 @@
-"""人物检测 + 视频内稳定 id（需求 ②，阶段 D）。
+"""人物检测 + 视频内稳定 id（YOLO + ByteTrack）。
 
 组成：
 - 检测后端：优先 ultralytics YOLO；其次 onnxruntime 加载配置的 YOLOv8 权重；
@@ -276,7 +276,7 @@ class Track:
 class ByteTrackTracker:
     """ByteTrack 风格跟踪器：预测 + IoU 匹配 + 丢失容忍。
 
-    关键点（D15）：未做新检测的帧也能给出 bbox（跟踪外推），
+    关键点：未做新检测的帧也能给出 bbox（跟踪外推），
     但结构化输出里 detected=false，验收时可与真检测区分。
     """
 

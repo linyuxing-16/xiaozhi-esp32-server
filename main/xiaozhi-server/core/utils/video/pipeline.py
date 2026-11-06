@@ -29,7 +29,7 @@ from core.utils.video.capabilities import detect_capabilities
 from core.utils.video.detector import ByteTrackTracker, DetectorBackend, create_detector
 from core.utils.video.face import FaceRecognizer, associate_faces_to_persons
 from core.utils.video.frames import VideoFrame
-from core.utils.video.scheduler import FrameScheduler, SchedulerConfig
+from core.utils.video.scheduler import LatestFramePolicy, SchedulerConfig
 from core.utils.video.speaker import (
     MouthMotionTracker,
     SpeechSegment,
@@ -123,13 +123,18 @@ class VideoPipeline:
         segments: Sequence[SpeechSegment],
         voiceprint_history: Dict[str, str],
         state: dict,
+        clues: Optional[Dict[int, dict]] = None,
+        defer_speaking: bool = False,
     ) -> List[dict]:
         """处理一帧，返回该帧的人物结构化列表。"""
         height, width = image.shape[:2]
         started = time.monotonic()
 
         detections = self.detector.detect(image) if plan.run_detect else []
-        tracks = state["tracker"].step(detections, detected=plan.run_detect)
+        # 只有"真跑了检测"的帧才允许让轨迹过期（跳过帧没有任何新证据）
+        tracks = state["tracker"].step(
+            detections, detected=plan.run_detect, allow_expire=plan.run_detect
+        )
 
         if plan.run_face and plan.run_detect:
             faces = self.recognizer.detect(image)
@@ -196,6 +201,23 @@ class VideoPipeline:
 
         segment = self._segment_for(frame.timestamp_ms, segments)
         speaking_ids = set()
+        if defer_speaking:
+            # 实时模式：ASR 的句级区间要到本轮结束才有，无法当场判定"谁在说话"。
+            # 因此这里只把打分所需线索（嘴部动作/正脸度/人脸框/声纹关联）存下来，
+            # 由 render_round() 在轮末统一判定，保证与离线重放同一套打分逻辑。
+            clue_bag = state.setdefault("clues", {})
+            clue_bag[int(frame.timestamp_ms)] = {
+                int(candidate.person_id): {
+                    "face_box": list(candidate.face_box) if candidate.face_box else None,
+                    "frame_width": int(candidate.frame_width),
+                    "frame_height": int(candidate.frame_height),
+                    "frontal_score": float(candidate.frontal_score),
+                    "mouth_motion": float(candidate.mouth_motion),
+                    "face_id": candidate.face_id,
+                }
+                for candidate in candidates
+            }
+            segment = None
         if segment is not None and candidates:
             scores = self.speaker_detector.score(
                 candidates, segment, voiceprint_history=voiceprint_history
@@ -228,7 +250,8 @@ class VideoPipeline:
             objects.append(entry)
 
         elapsed_ms = (time.monotonic() - started) * 1000.0
-        state["scheduler"].observe(elapsed_ms)
+        # 注意：这里只记录耗时用于统计，**不再**用它反向调节识别频率。
+        # 识别频率由 LatestFramePolicy 按"真实跳过的帧数"决定（处理慢 -> 跳过得多 -> 频率自然低）。
         state["elapsed"].append(elapsed_ms)
 
         if self.config.annotate:
@@ -256,28 +279,23 @@ class VideoPipeline:
             return AnalysisResult(ok=False, error="没有视频帧")
 
         segments = list(segments or [])
-        scheduler = FrameScheduler(self.config.scheduler)
-        state = {
-            "tracker": ByteTrackTracker(),
-            "scheduler": scheduler,
-            "elapsed": [],
-            "faces": {},
-            "face_ids": {},
-            # 每轮新建：person_id 每轮从 1 重编号，跨轮/跨会话共享会互相污染嘴部历史
-            "mouth_tracker": MouthMotionTracker(),
-        }
+        policy = LatestFramePolicy(self.config.scheduler)
+        state = self._new_state(policy)
         voiceprint_history: Dict[str, str] = {}
 
         out_frames: List[dict] = []
         annotated: List[VideoFrame] = []
         decode_failures = 0
+        # 离线重放：按 min_gap_frames 做确定性节流，语义与实时线程一致
+        skipped_since_detect = 0
 
         for frame in frames:
             image = annotator.decode_jpeg(frame.data)
             if image is None:
                 decode_failures += 1
                 continue
-            plan = scheduler.plan()
+            plan = policy.step(skipped_since_detect)
+            skipped_since_detect = 0 if plan.run_detect else skipped_since_detect + 1
             objects = self._analyze_frame(
                 image, frame, plan, segments, voiceprint_history, state
             )
@@ -296,32 +314,227 @@ class VideoPipeline:
                         )
                     )
 
+        return self._finish(
+            mode="replay",
+            out_frames=out_frames,
+            annotated=annotated,
+            source_frames=frames,
+            state=state,
+            policy=policy,
+            decode_failures=decode_failures,
+            session_id=session_id,
+            name=name,
+            mux=mux,
+        )
+
+    # ------------------------------------------------------- 实时结果导出
+    def _resolve_speaking(
+        self,
+        timestamp_ms: int,
+        clues: Dict[int, dict],
+        segments: Sequence[SpeechSegment],
+    ) -> set:
+        """轮末用 ASR 句级区间补判"这一帧谁在说话"。"""
+        segment = self._segment_for(timestamp_ms, segments)
+        if segment is None or not clues:
+            return set()
+        candidates = [
+            SpeakerCandidate(
+                person_id=int(pid),
+                face_box=info.get("face_box"),
+                frame_width=int(info.get("frame_width") or 0),
+                frame_height=int(info.get("frame_height") or 0),
+                frontal_score=float(info.get("frontal_score") or 0.0),
+                mouth_motion=float(info.get("mouth_motion") or 0.0),
+                face_id=info.get("face_id"),
+            )
+            for pid, info in clues.items()
+        ]
+        scores = self.speaker_detector.score(candidates, segment)
+        chosen = self.speaker_detector.decide(scores, self.speaker_detector.threshold)
+        return {chosen} if chosen is not None else set()
+
+    def render_round(
+        self,
+        frames: Sequence[VideoFrame],
+        records: Sequence[dict],
+        segments: Optional[Sequence[SpeechSegment]] = None,
+        session_id: str = "session",
+        name: str = "annotated",
+        mux: bool = True,
+        policy_stats: Optional[dict] = None,
+        skipped_frames: int = 0,
+        max_gap_frames: int = 0,
+        gap_warnings: int = 0,
+        face_detects: int = 0,
+    ) -> AnalysisResult:
+        """把"实时线程已经识别过的结果"渲染成标注视频 + 结构化 JSON。
+
+        与 analyze() 的区别：这里**不再做任何检测**，只按 records 里已经算好的
+        persons 逐帧画框、编码、封装。records 与 frames 按 timestamp_ms 对齐，
+        没有记录的帧（理论上不会出现）按"无人"处理并记一条 note。
+        """
+        caps = detect_capabilities()
+        if not frames:
+            return AnalysisResult(ok=False, error="没有视频帧")
+
+        segments = list(segments or [])
+        by_ts: Dict[int, List[dict]] = {}
+        for entry in records or ():
+            if not isinstance(entry, dict):
+                continue
+            try:
+                ts = int(entry.get("timestamp_ms", 0))
+            except (TypeError, ValueError):
+                continue
+            persons = [dict(p) for p in (entry.get("persons") or [])]
+            clues = entry.get("clues") or {}
+            # 轮末补判"谁在说话"：实时线程当时拿不到 ASR 句级区间，这里统一回填
+            if segments and clues:
+                speaking_ids = self._resolve_speaking(ts, clues, segments)
+                for person in persons:
+                    person["speaking"] = int(person.get("person_id")) in speaking_ids
+            by_ts[ts] = persons
+
+        out_frames: List[dict] = []
+        annotated: List[VideoFrame] = []
+        decode_failures = 0
+        missing = 0
+
+        for frame in frames:
+            image = annotator.decode_jpeg(frame.data)
+            if image is None:
+                decode_failures += 1
+                continue
+            ts = int(frame.timestamp_ms)
+            if ts in by_ts:
+                objects = by_ts[ts]
+            elif by_ts:
+                # 边界帧（用户段结束与小智段开始可能同一个时间戳）会被实时线程
+                # 打到其中一个 span 上。这里沿用它最近的已知结果，避免凭空丢框。
+                nearest = min(by_ts, key=lambda k: abs(k - ts))
+                objects = by_ts[nearest]
+                missing += 1
+            else:
+                objects = []
+                missing += 1
+            if self.config.annotate and objects:
+                annotator.draw_annotations(image, objects)
+            out_frames.append({"timestamp_ms": ts, "persons": objects})
+            if self.config.annotate:
+                encoded = annotator.encode_jpeg(image, self.config.jpeg_quality)
+                if encoded:
+                    annotated.append(
+                        VideoFrame(
+                            data=encoded,
+                            timestamp_ms=frame.timestamp_ms,
+                            width=image.shape[1],
+                            height=image.shape[0],
+                        )
+                    )
+        if missing:
+            logger.bind(tag=TAG).debug(f"[video] 实时结果缺失 {missing} 帧，按无人处理")
+
         source = annotated if annotated else list(frames)
+        video_path = None
+        if mux and caps.ffmpeg and source:
+            video_path = self._mux_video(source, session_id, name, None)
+            if video_path is None:
+                logger.bind(tag=TAG).warning("[video] 标注视频封装失败，仅返回结构化 JSON")
+
+        detected_frames = sum(
+            1 for entry in out_frames if any(p.get("detected") for p in entry["persons"])
+        )
+        total_persons = sum(len(entry["persons"]) for entry in out_frames)
+        scheduler_stats = dict(policy_stats or {})
+        scheduler_stats.update(
+            {
+                "mode": "realtime",
+                "skipped_frames": int(skipped_frames),
+                "max_gap_frames": int(max_gap_frames),
+                "gap_warnings": int(gap_warnings),
+                "face_detects": int(face_detects),
+            }
+        )
+        stats = {
+            "mode": "realtime",
+            "frames": len(out_frames),
+            "decode_failures": decode_failures,
+            "detected_frames": detected_frames,
+            "tracked_only_frames": len(out_frames) - detected_frames,
+            "persons_total": total_persons,
+            "scheduler": scheduler_stats,
+            "detector_backend": getattr(self.detector, "name", "unknown"),
+            "face_enabled": bool(getattr(self.recognizer, "enabled", False)),
+        }
+        if out_frames:
+            stats["tracked_only_ratio"] = round(
+                (len(out_frames) - detected_frames) / float(len(out_frames)), 4
+            )
+        return AnalysisResult(
+            ok=True,
+            video_path=video_path,
+            frames=out_frames,
+            stats=stats,
+            annotated_frames=annotated,
+        )
+
+    # ------------------------------------------------------------ 内部工具
+    def _new_state(self, policy: LatestFramePolicy) -> dict:
+        """一轮分析所需的全部有状态对象（每轮必须新建）。"""
+        # 轨迹丢失容忍必须覆盖"最长一次识别间隔"，否则被跳过的帧会因轨迹过期而丢框
+        max_misses = max(15, int(policy.config.max_skip_frames) + 5)
+        return {
+            "tracker": ByteTrackTracker(max_misses=max_misses),
+            "scheduler": policy,
+            "elapsed": [],
+            "faces": {},
+            "face_ids": {},
+            # 每轮新建：person_id 每轮从 1 重编号，跨轮/跨会话共享会互相污染嘴部历史
+            "mouth_tracker": MouthMotionTracker(),
+        }
+
+    def _finish(
+        self,
+        mode: str,
+        out_frames: List[dict],
+        annotated: List[VideoFrame],
+        source_frames: Sequence[VideoFrame],
+        state: dict,
+        policy: LatestFramePolicy,
+        decode_failures: int,
+        session_id: str,
+        name: str,
+        mux: bool,
+    ) -> AnalysisResult:
+        """封装视频 + 汇总统计（analyze 与实时导出共用口径）。"""
+        caps = detect_capabilities()
+        source = annotated if annotated else list(source_frames)
         video_path = None
         # mux=False：短视频兜底走"抽帧发图片"时不需要 mp4，省掉一次 ffmpeg 编码，
         # 直接降低本轮的首字延迟（标注帧仍通过 annotated_frames 返回）。
         if mux and caps.ffmpeg and source:
-            video_path = self._mux_video(source, session_id, name, scheduler)
+            video_path = self._mux_video(source, session_id, name, None)
             if video_path is None:
                 logger.bind(tag=TAG).warning("[video] 标注视频封装失败，仅返回结构化 JSON")
 
-        elapsed = state["elapsed"] or [0.0]
+        elapsed = state.get("elapsed") or [0.0]
         detected_frames = sum(
-            1 for entry in out_frames if any(p["detected"] for p in entry["persons"])
+            1 for entry in out_frames if any(p.get("detected") for p in entry["persons"])
         )
         total_persons = sum(len(entry["persons"]) for entry in out_frames)
         stats = {
+            "mode": mode,
             "frames": len(out_frames),
             "decode_failures": decode_failures,
+            # 以下耗时指标只用于诊断，**不再**参与识别频率的判定
             "avg_ms": round(float(np.mean(elapsed)), 2),
             "max_ms": round(float(np.max(elapsed)), 2),
             "p95_ms": round(float(np.percentile(elapsed, 95)), 2),
-            "budget_ms": self.config.scheduler.target_budget_ms,
-            "realtime": bool(np.mean(elapsed) <= self.config.scheduler.target_budget_ms),
             "detected_frames": detected_frames,
             "tracked_only_frames": len(out_frames) - detected_frames,
             "persons_total": total_persons,
-            "scheduler": scheduler.stats(),
+            "scheduler": policy.stats(),
             "detector_backend": getattr(self.detector, "name", "unknown"),
             "face_enabled": bool(getattr(self.recognizer, "enabled", False)),
         }
@@ -342,7 +555,7 @@ class VideoPipeline:
         frames: Sequence[VideoFrame],
         session_id: str,
         name: str,
-        scheduler: FrameScheduler,
+        scheduler: Optional[object] = None,
     ) -> Optional[str]:
         workdir = tempfile.mkdtemp(prefix="xzannot_")
         try:
@@ -402,7 +615,7 @@ class VideoPipeline:
 # - 创建过程用双重检查锁保护，避免并发连接各自加载一份模型；
 # - 共享后 detector / recognizer 内部的推理调用各自加锁（见 detector.py / face.py），
 #   保证不串结果；
-# - 有状态对象（FrameScheduler / ByteTrackTracker / MouthMotionTracker / 人脸缓存）
+# - 有状态对象（LatestFramePolicy / ByteTrackTracker / MouthMotionTracker / 人脸缓存）
 #   一律在 analyze() 内按轮次新建，不进单例。
 _pipeline: Optional["VideoPipeline"] = None
 _pipeline_lock = threading.Lock()

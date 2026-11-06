@@ -65,11 +65,9 @@ video:
   retention_rounds: 0      # 0 = 整个会话保留；N = 只保留最近 N 轮
   orphan_ttl_seconds: 3600
   scheduler:
-    detect_every_n_frames: 3
-    face_every_n_frames: 15
-    target_budget_ms: 33
-    adaptive: true
-    max_detect_interval: 6
+    min_gap_frames: 2          # 频率上限：相邻两次检测至少隔 2 帧
+    max_skip_frames: 12        # 频率下限：间隔超过 12 帧只告警，不改数据
+    face_every_n_detects: 5    # 每 5 次检测跑一次人脸
     detector_input_size: 320
   detector:
     model_path: "yolov8n.pt"
@@ -118,12 +116,19 @@ video:
     }
   ],
   "stats": {
+    "mode": "realtime",
     "frames": 30,
-    "avg_ms": 9.4,
-    "p95_ms": 18.2,
-    "budget_ms": 33,
-    "realtime": true,
-    "tracked_only_ratio": 0.65,
+    "detected_frames": 15,
+    "tracked_only_ratio": 0.5,
+    "scheduler": {
+      "min_gap_frames": 2,
+      "max_skip_frames": 12,
+      "detects": 15,
+      "skipped_frames": 15,
+      "max_gap_frames": 3,
+      "gap_warnings": 0,
+      "face_detects": 3
+    },
     "detector_backend": "fake",
     "face_enabled": true
   }
@@ -160,17 +165,29 @@ sentences:
 ## 6. 实时性
 
 实时性为硬要求：允许降低识别频率、允许使用轻量模型，但必须保证实时。
-做法是三级差异化调度（检测降频 + 跟踪补帧 + 人脸低频）：
+
+**核心规则：永远只处理最新那一帧。**
+
+说话期间由后台线程（`core/utils/video/realtime.py`）持续消费帧缓冲：
+处理完一帧后，期间新到的帧**不再逐帧检测**，下一次直接取最新的那一帧。
+所以处理越慢 → 一次消费时跳过的帧越多 → 识别频率自然下降。
+**没有任何"按毫秒预算反推间隔"的逻辑**（v1 的 `target_budget_ms` 已删除）。
 
 | 处理项 | 频率 | 说明 |
 | --- | --- | --- |
-| YOLO 检测 | 每 `detect_every_n_frames`=3 帧 | 最贵，必须降频 |
-| ByteTrack 跟踪 | 每帧 | 只算 IoU + 外推，<1ms |
-| 人脸检测+识别 | 每 `face_every_n_frames`=15 帧 | 人脸不变，无需高频 |
-| 说话判定 + 画框 | 每帧 | 必须逐帧 |
+| YOLO 检测 | 每到达一批帧只检测最新 1 帧，且间隔 ≥ `min_gap_frames` | 最贵，靠"只取最新帧"自然降频 |
+| ByteTrack 跟踪 | 每个被跳过的帧都推进一次 | 只算 IoU + 外推，<1ms；保证每帧都有 bbox |
+| 人脸检测+识别 | 每 `face_every_n_detects` 次检测 | 人脸不变，无需高频 |
+| 说话判定 + 画框 | 每帧；说话判定延到轮末用 ASR 区间统一打分 | 实时阶段拿不到 ASR 句级区间 |
 
-超 `target_budget_ms`（33ms）自动加大检测间隔（上限 `max_detect_interval`=6），
-负载回落逐步恢复；每一级都写日志（`level` 1/2/3）。
+两个界限的语义：
+
+- `min_gap_frames`（最快档）：相邻两次检测之间**至少**隔几帧。帧数越大 = 识别越慢。
+- `max_skip_frames`（最慢档）：相邻两次检测间隔**超过**它就告警，说明本机处理速度
+  已低于设备推流帧率。**只告警，视频与逐帧 JSON 的内容一个字都不改**。
+
+轨迹保留：只有"真正跑了检测却没匹配上"的帧才算一次未命中，被跳过的帧不算，
+否则轨迹会在长间隔中间过期、导致跳过的帧拿不到 bbox。
 帧缓冲有界（`max_buffer_frames`），满了丢最旧，**音频链路永不被阻塞**。
 
 ## 7. 测试

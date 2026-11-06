@@ -9,8 +9,9 @@
 - face: 人脸识别 + SQLite 底库（跨视频唯一的 face_id）
 - speaker: 说话人判定（音画启发式）
 - annotator: 逐帧画框叠加（人物 id / 人脸 id / 是否说话）
-- scheduler: 三级差异化实时调度（保证实时）
-- pipeline: 视觉分析管线编排，产出标注视频 + frames 结构化 JSON
+- scheduler: 识别频率策略（只配上下限，实际频率由处理速度决定）
+- realtime: 实时识别线程（永远只处理最新一帧，跳过的帧仍保留并跟踪外推）
+- pipeline: 视觉分析管线编排，产出标注视频 + frames 结构化 JSON（含实时结果的导出路径）
 - store: 视频生命周期与孤儿文件清理（不再被引用后删除）
 - session: 单连接视频会话编排（把上面各层接到 ConnectionHandler）
 """

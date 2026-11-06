@@ -16,7 +16,7 @@ from core.utils.video.detector import ByteTrackTracker, Detection
 from core.utils.video.face import FaceObservation
 from core.utils.video.frames import VideoFrame
 from core.utils.video.pipeline import PipelineConfig, VideoPipeline
-from core.utils.video.scheduler import FrameScheduler, SchedulerConfig
+from core.utils.video.scheduler import LatestFramePolicy, SchedulerConfig
 from core.utils.video.speaker import (
     HeuristicSpeakerDetector,
     SpeechSegment,
@@ -95,24 +95,79 @@ def _jpeg_frames(count=12, width=320, height=240):
     return frames
 
 
-def test_scheduler_detects_every_n_frames():
-    scheduler = FrameScheduler(SchedulerConfig(detect_every_n_frames=3, face_every_n_frames=15))
-    plans = [scheduler.plan() for _ in range(7)]
+def test_policy_min_gap_cadence():
+    """min_gap_frames=3：每 3 帧最多识别 1 次。"""
+    policy = LatestFramePolicy(SchedulerConfig(min_gap_frames=3, face_every_n_detects=5))
+    # 模拟"每帧都到达、且处理足够快"：gap 依次为 0,1,2,0,1,2...
+    plans = []
+    gap = 0
+    for _ in range(7):
+        plan = policy.step(gap)
+        plans.append(plan)
+        gap = 0 if plan.run_detect else gap + 1
+    # 第一帧必检测（建立跟踪轨迹），之后每 3 帧一次
     assert [p.run_detect for p in plans] == [True, False, False, True, False, False, True]
-    assert plans[0].run_face is True
-    assert all(not p.run_face for p in plans[1:])
 
 
-def test_scheduler_adapts_when_over_budget():
-    scheduler = FrameScheduler(
-        SchedulerConfig(detect_every_n_frames=3, target_budget_ms=33, max_detect_interval=6)
+def test_policy_gap_drives_detection_not_time_budget():
+    """识别频率由"跳过了几帧"决定，与任何毫秒预算无关。"""
+    policy = LatestFramePolicy(SchedulerConfig(min_gap_frames=2))
+    # 处理很快：每次只跳过 1 帧 -> 每帧都检测
+    assert policy.step(1).run_detect is True
+    assert policy.step(1).run_detect is True
+    # 处理很慢：一次跳过 9 帧 -> 照样只检测"最新那一帧"
+    assert policy.step(9).run_detect is True
+    stats = policy.stats()
+    assert stats["detects"] == 3
+    assert stats["max_gap_frames"] == 9
+    # 策略自身不做任何"按耗时调间隔"的动作：不存在 target_budget_ms 参与
+    assert "target_budget_ms" not in stats
+
+
+def test_policy_warns_when_gap_exceeds_max_but_keeps_data():
+    """超过 max_skip_frames 只告警，不改变记录。"""
+    policy = LatestFramePolicy(SchedulerConfig(min_gap_frames=2, max_skip_frames=12))
+    assert policy.step(20).gap_warning is True
+    assert policy.stats()["gap_warnings"] == 1
+    # 告警不影响"这帧仍然被检测"这一事实
+    assert policy.stats()["detects"] == 1
+
+
+def test_policy_skip_never_detects():
+    policy = LatestFramePolicy(SchedulerConfig(min_gap_frames=2))
+    plan = policy.skip()
+    assert plan.run_detect is False
+    assert plan.run_face is False
+    assert policy.stats()["skipped_frames"] == 1
+    assert policy.stats()["detects"] == 0
+
+
+def test_policy_face_runs_every_n_detects():
+    policy = LatestFramePolicy(SchedulerConfig(min_gap_frames=1, face_every_n_detects=3))
+    # 第 1 次检测就跑人脸，之后每 3 次检测一次
+    faces = [policy.step(0).run_face for _ in range(7)]
+    assert faces == [True, False, False, True, False, False, True]
+
+
+def test_scheduler_backward_compatible_old_keys():
+    """旧配置（detect_every_n_frames / max_detect_interval）仍能构造等价配置。"""
+    config = SchedulerConfig.from_config(
+        {"detect_every_n_frames": 6, "max_detect_interval": 12, "face_every_n_frames": 15}
     )
-    scheduler.observe(120.0)
-    assert scheduler.detect_interval == 4
-    scheduler.observe(120.0)
-    assert scheduler.detect_interval == 5
-    stats = scheduler.stats()
-    assert stats["level"] >= 2
+    assert config.min_gap_frames == 6
+    assert config.max_skip_frames == 12
+    assert config.face_every_n_detects == 3  # round(15 / 6) = 3
+    # 旧名只读别名仍可读
+    assert config.detect_every_n_frames == 6
+    assert config.max_detect_interval == 12
+
+
+def test_scheduler_bounds_are_corrected():
+    config = SchedulerConfig.from_config(
+        {"min_gap_frames": 10, "max_skip_frames": 3}
+    )
+    assert config.min_gap_frames == 10
+    assert config.max_skip_frames == 10  # 抬升到 min，不抛异常
 
 
 def test_tracker_keeps_id_when_detection_skipped():
@@ -153,8 +208,9 @@ def test_pipeline_every_frame_has_bbox_and_detected_flag(_clean_output_dir):
     assert any(detected)
     assert not all(detected), "降频下应存在跟踪外推帧（detected=false）"
 
-    # 实时性判据：detected=false 帧占比 <= 2/3（检测每 3 帧一次时正好是边界，留浮点容差）
-    assert result.stats["tracked_only_ratio"] <= 2.0 / 3.0 + 1e-3
+    # 降采样判据：detected=false 帧占比由 min_gap_frames 决定（默认 2 -> 最多 1/2）
+    min_gap = PipelineConfig().scheduler.min_gap_frames
+    assert result.stats["tracked_only_ratio"] <= 1.0 - 1.0 / min_gap + 1e-3
 
     # person_id 全程不跳变
     ids = {p["person_id"] for entry in result.frames for p in entry["persons"]}

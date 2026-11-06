@@ -35,6 +35,7 @@ from core.utils.video.pipeline import (
     VideoPipeline,
     get_video_pipeline,
 )
+from core.utils.video.realtime import RealtimeVideoWorker
 from core.utils.video.recorder import PcmFrame, RecordingRequest, VideoRecorder
 from core.utils.video.speaker import SpeechSegment
 from core.utils.video.store import VideoStore, get_video_store
@@ -152,6 +153,12 @@ class VideoSession:
         self._recorder = recorder
         self._pipeline_lock = threading.Lock()
 
+        # 实时识别线程（仅 analyze=true 时启用；懒启动，见 _ensure_worker）
+        self._worker: Optional[RealtimeVideoWorker] = None
+        self._worker_lock = threading.Lock()
+        self._worker_failed = False
+        self._span_kind: Optional[str] = None
+
         if self.enabled:
             caps = detect_capabilities()
             logger.bind(tag=TAG).info(
@@ -175,13 +182,19 @@ class VideoSession:
         if parsed is None:
             return True
         device_ts, jpeg = parsed
-        self._frames.put(
-            VideoFrame(
-                data=jpeg,
-                timestamp_ms=int(timestamp_ms if timestamp_ms is not None else now_ms()),
-                device_ts_ms=int(device_ts),
-            )
+        frame = VideoFrame(
+            data=jpeg,
+            timestamp_ms=int(timestamp_ms if timestamp_ms is not None else now_ms()),
+            device_ts_ms=int(device_ts),
         )
+        self._frames.put(frame)
+        # 实时识别：只入队（纯内存操作），实际"取最新帧检测"由后台线程做
+        worker = self._ensure_worker()
+        if worker is not None:
+            try:
+                worker.push(frame, self._span_kind)
+            except Exception as exc:  # noqa: BLE001 - 实时失败只降级
+                logger.bind(tag=TAG).debug(f"[video] 实时识别入队失败: {exc}")
         return True
 
     def push_pcm(self, pcm: bytes, timestamp_ms: Optional[int] = None) -> None:
@@ -209,6 +222,8 @@ class VideoSession:
         with self._lock:
             if self._user_span is None:
                 self._user_span = (ts, ts)
+                # 实时线程用 span 标签判断帧归属，避免事后按时间戳猜区间
+                self._span_kind = "user"
 
     def on_user_speech_stop(self, timestamp_ms: Optional[int] = None) -> None:
         if not self.enabled:
@@ -218,6 +233,8 @@ class VideoSession:
             if self._user_span is not None:
                 start, _ = self._user_span
                 self._user_span = (start, ts)
+            if self._span_kind == "user":
+                self._span_kind = None
 
     def on_tts_start(self, timestamp_ms: Optional[int] = None) -> None:
         if not self.enabled:
@@ -226,6 +243,7 @@ class VideoSession:
         with self._lock:
             if self._tts_span is None:
                 self._tts_span = (ts, ts)
+                self._span_kind = "tts"
 
     def on_tts_stop(self, timestamp_ms: Optional[int] = None) -> None:
         if not self.enabled:
@@ -237,6 +255,8 @@ class VideoSession:
                 self._tts_span = (start, ts)
                 self._last_tts_span = self._tts_span
                 self._tts_span = None
+            if self._span_kind == "tts":
+                self._span_kind = None
 
     # ------------------------------------------------------------ 一轮结束
     def build_round(self, asr_result: Optional[AsrResult] = None) -> RoundArtifacts:
@@ -248,6 +268,14 @@ class VideoSession:
 
         if asr_result is not None:
             artifacts.asr = asr_result.to_dict()
+
+        # 先让实时线程把本轮的帧消费完，再取快照，避免"渲染时仍在写入"的竞态
+        worker = self._worker
+        if worker is not None:
+            try:
+                worker.flush(timeout=2.0)
+            except Exception as exc:  # noqa: BLE001
+                logger.bind(tag=TAG).debug(f"[video] 等待实时线程失败: {exc}")
 
         with self._lock:
             user_span = self._user_span
@@ -310,6 +338,14 @@ class VideoSession:
             self._register_media("tts", artifacts.tts_video, artifacts.tts_images)
 
         self.store.prune_rounds(self.session_id, self.round_index)
+
+        # 一轮结束：把实时线程的轮次状态清零，避免人物/face_id/计数污染下一轮
+        worker = self._worker
+        if worker is not None:
+            try:
+                worker.reset_round()
+            except Exception as exc:  # noqa: BLE001 - 重置失败只降级
+                logger.bind(tag=TAG).debug(f"[video] 重置实时线程轮次失败: {exc}")
         return artifacts
 
     def _render_and_analyze(
@@ -344,13 +380,7 @@ class VideoSession:
             try:
                 pipeline = self._get_pipeline()
                 with self._pipeline_lock:
-                    result = pipeline.analyze(
-                        window,
-                        segments=segments,
-                        session_id=self.session_id,
-                        name=f"{kind}_round{self.round_index}",
-                        mux=not image_mode,
-                    )
+                    result = self._analyze_window(kind, window, segments, image_mode, pipeline)
                 if result.ok:
                     analysis = {
                         "video": result.video_path,
@@ -416,6 +446,46 @@ class VideoSession:
                 logger.bind(tag=TAG).error(f"[video] {kind} 录制异常: {exc}")
                 artifacts.notes.append(f"{kind} 录制异常: {exc}")
         return video_path, [], analysis
+
+    def _analyze_window(
+        self,
+        kind: str,
+        window: Sequence[VideoFrame],
+        segments: Sequence[SpeechSegment],
+        image_mode: bool,
+        pipeline: VideoPipeline,
+    ):
+        """优先用实时线程已算好的结果导出；不可用时回退离线重放。"""
+        worker = self._worker
+        if worker is not None and not worker.degraded:
+            # 等本段帧被消费干净（有超时，绝不无限等待）
+            if worker.flush(timeout=0.2):
+                records = worker.records_for(kind)
+                if records:
+                    stats = worker.stats()
+                    return pipeline.render_round(
+                        window,
+                        records,
+                        segments=segments,
+                        session_id=self.session_id,
+                        name=f"{kind}_round{self.round_index}",
+                        mux=not image_mode,
+                        policy_stats=stats,
+                        skipped_frames=stats.get("skipped_frames", 0),
+                        max_gap_frames=stats.get("max_gap_frames", 0),
+                        gap_warnings=stats.get("gap_warnings", 0),
+                        face_detects=stats.get("face_detects", 0),
+                    )
+            logger.bind(tag=TAG).debug(
+                f"[video] {kind} 实时结果不可用，回退离线重放"
+            )
+        return pipeline.analyze(
+            window,
+            segments=segments,
+            session_id=self.session_id,
+            name=f"{kind}_round{self.round_index}",
+            mux=not image_mode,
+        )
 
     def _pick_image_indices(
         self, stamps: Sequence[int], interval_ms: int
@@ -532,6 +602,51 @@ class VideoSession:
             self._recorder = VideoRecorder(self.output_dir, fps=self.fps)
         return self._recorder
 
+    def _ensure_worker(self) -> Optional[RealtimeVideoWorker]:
+        """懒启动实时识别线程；不可用时返回 None，调用方回退到离线重放。"""
+        if not self.analyze or self._worker_failed:
+            return None
+        if self._worker is not None:
+            return self._worker
+        with self._worker_lock:
+            if self._worker is not None:
+                return self._worker
+            if self._worker_failed:
+                return None
+            try:
+                pipeline = self._get_pipeline()
+                worker = RealtimeVideoWorker(
+                    config=pipeline.config,
+                    pipeline=pipeline,
+                    session_id=self.session_id,
+                )
+                if not worker.start():
+                    self._worker_failed = True
+                    return None
+                self._worker = worker
+                logger.bind(tag=TAG).info(
+                    f"[video] 实时识别线程已启动 session={self.session_id}"
+                    f"（min_gap_frames={worker.round.policy.config.min_gap_frames}, "
+                    f"max_skip_frames={worker.round.policy.config.max_skip_frames}）"
+                )
+                return worker
+            except Exception as exc:  # noqa: BLE001 - 启动失败一律降级
+                self._worker_failed = True
+                logger.bind(tag=TAG).error(
+                    f"[video] 实时识别线程不可用，回退离线重放: {exc}"
+                )
+                return None
+
+    def _stop_worker(self) -> None:
+        with self._worker_lock:
+            worker = self._worker
+            self._worker = None
+        if worker is not None:
+            try:
+                worker.stop()
+            except Exception as exc:  # noqa: BLE001 - 退出路径不抛
+                logger.bind(tag=TAG).debug(f"[video] 停止实时识别线程失败: {exc}")
+
     def _get_pipeline(self) -> VideoPipeline:
         """取视觉管线。
 
@@ -550,6 +665,8 @@ class VideoSession:
         说明：逐帧结构化 JSON（`*_frames.json`）是分析产物、不是视频，
         会话结束后不删除（验收需要留档核对）；如需清理请用 video.output_dir 整体删除。
         """
+        # 先停实时识别线程，避免它继续消费已清理的帧
+        self._stop_worker()
         self._frames.clear()
         with self._lock:
             self._pcm.clear()

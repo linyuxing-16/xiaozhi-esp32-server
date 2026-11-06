@@ -1253,18 +1253,16 @@ video:
   # 兜底清理：超过该秒数仍无活动的会话视频视为孤儿
   orphan_ttl_seconds: 3600
 
-  # 三级差异化实时调度（检测降频 + 跟踪补帧 + 人脸低频）
+  # 识别频率调度：只配上下限，实际频率由"处理速度"决定
+  #   后台线程处理完一帧后，期间新到的帧不再逐帧检测，下一次直接取最新那一帧；
+  #   被跳过的帧仍保留在视频与逐帧 JSON 里，用 ByteTrack 外推补 bbox（detected=false）。
   scheduler:
-    # YOLO 检测间隔（帧）：每 3 帧检测 1 次
-    detect_every_n_frames: 3
-    # 人脸检测+识别间隔（帧）：每 15 帧 1 次
-    face_every_n_frames: 15
-    # 单帧处理预算（毫秒）：30fps -> 33ms
-    target_budget_ms: 33
-    # 超预算时自动加大检测间隔
-    adaptive: true
-    # 检测间隔上限（降级到最保守档位）
-    max_detect_interval: 6
+    # 频率上限（最快档）：相邻两次检测之间至少隔 N 帧（帧数越大 = 识别越慢）
+    min_gap_frames: 2
+    # 频率下限（最慢档）：相邻两次检测间隔超过 N 帧就告警（只告警，不改数据）
+    max_skip_frames: 12
+    # 每 N 次"检测帧"跑一次人脸检测+识别
+    face_every_n_detects: 5
     # 检测输入尺寸（降分辨率档位）
     detector_input_size: 320
 

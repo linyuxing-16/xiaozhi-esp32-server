@@ -278,6 +278,11 @@ class ByteTrackTracker:
 
     关键点：未做新检测的帧也能给出 bbox（跟踪外推），
     但结构化输出里 detected=false，验收时可与真检测区分。
+
+    max_misses 的语义是"连续多少帧没被真检测仍然保留轨迹"。在"只处理最新帧"
+    的模式下，一次识别间隔可能很长（处理越慢、机器越弱，间隔越大），
+    因此它必须随 max_skip_frames 放大，否则轨迹会在两次检测之间过期，
+    被跳过的帧就再也补不出 bbox。
     """
 
     def __init__(self, iou_threshold: float = 0.3, max_misses: int = 15):
@@ -292,10 +297,18 @@ class ByteTrackTracker:
         self._next_id += 1
         return track_id
 
-    def step(self, detections: Sequence[Detection], detected: bool) -> List[Track]:
+    def step(
+        self, detections: Sequence[Detection], detected: bool, allow_expire: bool = True
+    ) -> List[Track]:
         """推进一帧。
 
         detections: 本帧新检测（detected=False 时传空列表，全部走外推）
+        allow_expire: 是否允许因"连续未命中"删除轨迹。
+
+            "只处理最新帧"模式下，两次检测之间可能隔着很多被跳过的帧；
+            这些帧**没有任何新证据**说明人物离开了，若让它们累计 misses，
+            轨迹会在间隔中间过期，被跳过的帧就再也补不出 bbox。
+            因此只有"真正跑了检测却没匹配上"的帧才算一次未命中。
         """
         self.frame_index += 1
 
@@ -329,9 +342,10 @@ class ByteTrackTracker:
                 track.update(detections[matched_track[ti]])
                 survivors.append(track)
             else:
-                track.misses += 1
                 track.detected = False
-                if track.misses <= self.max_misses:
+                if allow_expire:
+                    track.misses += 1
+                if not allow_expire or track.misses <= self.max_misses:
                     track.detection = track.predict()
                     survivors.append(track)
         self.tracks = survivors

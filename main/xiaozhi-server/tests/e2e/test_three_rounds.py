@@ -102,7 +102,7 @@ def _build_session(tmpdir, store, pipeline):
             "output_dir": tmpdir,
             "max_buffer_frames": 600,
             "retention_rounds": 0,
-            "scheduler": {"detect_every_n_frames": 3, "face_every_n_frames": 15},
+            "scheduler": {"min_gap_frames": 2, "max_skip_frames": 12},
             "speaker": {"threshold": 0.5},
         }
     }
@@ -234,9 +234,22 @@ def test_three_rounds_end_to_end(workdir):
     # ---------------- 断言：实时性与跟踪补帧 ----------------
     for artifacts in all_rounds:
         stats = artifacts.user_analysis["stats"]
-        assert stats["avg_ms"] <= 33, f"逐帧平均耗时超预算: {stats}"
-        assert stats["realtime"] is True
-        assert stats["tracked_only_ratio"] <= 2.0 / 3.0 + 1e-3
+        # 识别频率不再由毫秒预算反推：只校验"只处理最新帧"的调度口径
+        assert stats["mode"] in ("realtime", "replay")
+        scheduler_stats = stats["scheduler"]
+        min_gap = scheduler_stats["min_gap_frames"]
+        max_skip = scheduler_stats["max_skip_frames"]
+        assert min_gap >= 1 and max_skip >= min_gap
+        # 每段至少有 1 次真实检测（冷启动必须建轨迹）
+        assert scheduler_stats["detects"] >= 1
+        # 关键口径不变：无论检测次数多少，每一帧都必须有人物框（跟踪外推补齐）
+        for entry in artifacts.user_analysis["frames"]:
+            assert entry["persons"], "每一帧都应有人物 bbox（跟踪补帧）"
+            for person in entry["persons"]:
+                assert isinstance(person["detected"], bool)
+                assert len(person["bbox"]) == 4
+        # "只处理最新帧"的统计必须存在
+        assert "skipped_frames" in scheduler_stats or stats["mode"] == "replay"
 
     # ---------------- 断言：消息列表里小智输出段索引 < 用户说话段索引 ----------------
     from core.utils.video.round import put_round_messages

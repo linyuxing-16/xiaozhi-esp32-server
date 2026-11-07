@@ -80,6 +80,35 @@ def _preload_video_pipeline(config: dict) -> None:
     threading.Thread(target=_worker, name="video-preload", daemon=True).start()
 
 
+def _preload_voiceprint_engine(config: dict) -> None:
+    """后台线程预加载声纹引擎（仅 voiceprint.mode == local 时）。"""
+    voiceprint_config = config.get("voiceprint") or {}
+    if str(voiceprint_config.get("mode") or "").lower() != "local":
+        return
+
+    def _worker():
+        import time as _time
+
+        started = _time.monotonic()
+        try:
+            from core.utils.voiceprint.embedding import get_embedding_engine
+
+            engine = get_embedding_engine(voiceprint_config)
+            if engine is None:
+                logger.bind(tag=TAG).warning(
+                    "[voiceprint] 声纹引擎预加载失败，声纹识别将保持关闭"
+                )
+                return
+            logger.bind(tag=TAG).info(
+                f"[voiceprint] 声纹引擎预加载完成，耗时 "
+                f"{(_time.monotonic() - started) * 1000:.0f}ms（维度={engine.dim}）"
+            )
+        except Exception as exc:  # noqa: BLE001 - 预加载失败只降级
+            logger.bind(tag=TAG).warning(f"[voiceprint] 声纹引擎预加载异常: {exc}")
+
+    threading.Thread(target=_worker, name="voiceprint-preload", daemon=True).start()
+
+
 async def main():
     check_ffmpeg_installed()
     config = await load_config()
@@ -109,6 +138,10 @@ async def main():
     # 管线是进程级单例，放后台线程里加载一次，之后所有连接共享：
     # 服务启动时间不变，但首个连接的"本轮视频准备"不再包含模型加载。
     _preload_video_pipeline(config)
+
+    # 声纹引擎预加载：CAM++ 模型加载约 1~2 秒。
+    # 放后台线程加载，避免拖慢服务启动，也避免首个连接的第一句话多等一次模型加载。
+    _preload_voiceprint_engine(config)
 
     # 启动 WebSocket 服务器
     ws_server = WebSocketServer(config)

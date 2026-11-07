@@ -12,8 +12,13 @@ TAG = __name__
 logger = setup_logging()
 
 
-class VoiceprintProvider:
-    """声纹识别服务提供者"""
+class RemoteVoiceprintProvider:
+    """远程声纹识别服务提供者（调用独立部署的 xinnan-tech/voiceprint-api）。
+
+    保留此类仅为向后兼容：新代码请使用
+    core.utils.voiceprint.create_voiceprint_provider(config)，
+    它会根据 voiceprint.mode 决定走内置 sherpa-onnx（local）还是本类（remote）。
+    """
     
     def __init__(self, config: dict):
         self.original_url = config.get("url", "")
@@ -196,3 +201,21 @@ class VoiceprintProvider:
             logger.bind(tag=TAG).error(f"声纹识别失败: {e}")
             return None
 
+
+# 向后兼容别名：历史代码 / 第三方插件可能直接 import VoiceprintProvider。
+VoiceprintProvider = RemoteVoiceprintProvider
+
+# 工厂函数也在这里 re-export，方便 connection.py 只改一处 import。
+from core.utils.voiceprint.provider import (  # noqa: E402
+    LocalVoiceprintProvider,
+    VoiceprintProviderBase,
+    create_voiceprint_provider,
+)
+
+__all__ = [
+    "VoiceprintProvider",
+    "RemoteVoiceprintProvider",
+    "LocalVoiceprintProvider",
+    "VoiceprintProviderBase",
+    "create_voiceprint_provider",
+]

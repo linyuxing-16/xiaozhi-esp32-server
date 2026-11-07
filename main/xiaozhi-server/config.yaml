@@ -187,16 +187,47 @@ plugins:
     api_key: "mk-xxx"
 # 声纹识别配置
 voiceprint:
-  # 声纹接口地址
-  url: 
-  # 说话人配置：speaker_id,名称,描述
+  # 运行模式：
+  #   local  = 内置 sherpa-onnx（CAM++ 模型），不需要任何外部服务，推荐
+  #   remote = 调用独立部署的 voiceprint-api（老部署方式，向后兼容）
+  # 不填 mode 但填了 url 时按 remote 处理，老配置无需迁移。
+  mode: local
+
+  # ---------------- local 模式参数 ----------------
+  # 模型目录（目录下需要有 model_file 指定的 onnx 文件）。
+  # 首次启动若文件不存在会自动下载（约 28MB）；下载失败只打印手工命令，不影响对话。
+  # 该目录已被 .gitignore 的 "main/xiaozhi-server/models/sherpa-onnx*" 覆盖。
+  model_dir: models/sherpa-onnx-3dspeaker-campplus-zh-cn-16k-common
+  model_file: 3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx
+  # 声纹特征底库（SQLite 单文件）
+  db_path: data/voiceprint/speakers.db
+  # onnxruntime 推理线程数（实测单线程 3 秒音频约 250ms，2 线程更快）
+  num_threads: 2
+  # 送入模型的最长音频（毫秒）：超出时截取末尾片段，用于锁死单次耗时
+  max_audio_ms: 6000
+  # 单次识别超时（秒）：超时按「未识别」处理，不拖慢整轮对话
+  identify_timeout: 3.0
+  # 是否允许自动下载模型
+  auto_download: true
+
+  # ---------------- 说话人配置 ----------------
+  # 每项格式：speaker_id,名称,描述
+  # 智控台部署时该列表由 manager-api 动态下发覆盖，这里只对单模块部署生效。
   speakers:
     - "test1,张三,张三是一个程序员"
     - "test2,李四,李四是一个产品经理"
     - "test3,王五,王五是一个设计师"
-  # 声纹识别相似度阈值，范围0.0-1.0，默认0.4
-  # 数值越高越严格，减少误识别但可能增加拒识率
-  similarity_threshold: 0.4
+
+  # 声纹识别相似度阈值，范围0.0-1.0。
+  # CAM++ 实测：同人通常 >0.7，异人 <0.45（偶有 0.41）。
+  # 因此不建议低于 0.45，否则会把不同的人误判成同一人；
+  # 高于 0.6 则可能拒识本人。推荐 0.45~0.50。
+  similarity_threshold: 0.45
+
+  # ---------------- remote 模式参数（兼容老部署） ----------------
+  # 声纹接口地址，形如 http://192.168.1.25:8005/voiceprint/health?key=abcd
+  # 只有 mode: remote 时才会使用。
+  url:
 
 # #####################################################################################
 # ################################以下是角色模型配置######################################

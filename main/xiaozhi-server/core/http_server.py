@@ -3,6 +3,7 @@ from aiohttp import web
 from config.logger import setup_logging
 from core.api.ota_handler import OTAHandler
 from core.api.vision_handler import VisionHandler
+from core.api.voiceprint_handler import VoiceprintHandler
 
 TAG = __name__
 
@@ -13,6 +14,8 @@ class SimpleHttpServer:
         self.logger = setup_logging()
         self.ota_handler = OTAHandler(config)
         self.vision_handler = VisionHandler(config)
+        # 声纹接口：替代独立的 voiceprint-api 服务，供智控台注册/识别/删除声纹
+        self.voiceprint_handler = VoiceprintHandler(config)
 
     def _get_websocket_url(self, local_ip: str, port: int) -> str:
         """获取websocket地址
@@ -40,7 +43,9 @@ class SimpleHttpServer:
             port = int(server_config.get("http_port", 8003))
 
             if port:
-                app = web.Application()
+                # client_max_size：aiohttp 默认只允许 1MB 请求体，
+                # 而声纹注册要上传 WAV（上限 5MB），所以放宽到 8MB 留余量。
+                app = web.Application(client_max_size=8 * 1024 * 1024)
 
                 if not read_config_from_api:
                     # 如果没有开启智控台，只是单模块运行，就需要再添加简单OTA接口，用于下发websocket接口
@@ -71,6 +76,29 @@ class SimpleHttpServer:
                         ),
                         web.options(
                             "/mcp/vision/explain", self.vision_handler.handle_options
+                        ),
+                    ]
+                )
+                # 声纹接口（与 voiceprint-api 契约一致）：
+                # 智控台只需把参数 server.voice_print 指向本服务的该端口即可。
+                app.add_routes(
+                    [
+                        web.get("/voiceprint/health", self.voiceprint_handler.handle_health),
+                        web.post(
+                            "/voiceprint/register",
+                            self.voiceprint_handler.handle_register,
+                        ),
+                        web.post(
+                            "/voiceprint/identify",
+                            self.voiceprint_handler.handle_identify,
+                        ),
+                        web.delete(
+                            "/voiceprint/{speaker_id}",
+                            self.voiceprint_handler.handle_delete,
+                        ),
+                        web.options(
+                            "/voiceprint/{tail:.*}",
+                            self.voiceprint_handler.handle_options,
                         ),
                     ]
                 )

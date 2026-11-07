@@ -320,7 +320,11 @@ Websocket接口地址: wss://2662r3426b.vicp.fun/xiaozhi/v1/
 
 | 使用方式 | 支持平台 | 免费平台 |
 |:---:|:---:|:---:|
-| 本地使用 | 3D-Speaker | 3D-Speaker |
+| 内置（sherpa-onnx，无需额外服务） | 3D-Speaker CAM++ | 3D-Speaker CAM++ |
+| 接口调用（独立 voiceprint-api，兼容旧部署） | xinnan-tech/voiceprint-api | xinnan-tech/voiceprint-api |
+
+> 内置模式：模型 28.3MB，CPU 单次推理约 200~400ms，底库用 SQLite，无需 MySQL。
+> 详见 [声纹识别启用指南](./docs/voiceprint-integration.md)。
 
 ---
 

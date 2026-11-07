@@ -1,235 +1,250 @@
 # 声纹识别启用指南
 
-本教程包含3个部分
-- 1、如何部署声纹识别这个服务
-- 2、全模块部署时，怎么配置声纹识别接口
-- 3、最简化部署时，怎么配置声纹识别
+声纹识别（说话人识别）让设备能区分「当前是谁在说话」，并把身份交给大模型做个性化回应。
 
-# 1、如何部署声纹识别这个服务
+> **重点：从本版本起声纹识别已内置到 xiaozhi-server 进程内，不再需要单独部署 voiceprint-api 服务。**
 
-## 第一步，下载声纹识别项目源码
+---
 
-浏览器打开[声纹识别项目地址](https://github.com/xinnan-tech/voiceprint-api)
+## 0、两种模式怎么选
 
-打开完，找到页面中一个绿色的按钮，写着`Code`的按钮，点开它，然后你就看到`Download ZIP`的按钮。
+| 模式 | 需要额外部署 | 单次推理耗时 | 推荐场景 |
+|---|---|---|---|
+| `local`（**推荐**） | 无 | CPU 约 200~400ms | 所有新部署 |
+| `remote` | 需要 voiceprint-api 容器 + MySQL | Docker/CPU 上可能 5s+ | 已部署过 voiceprint-api 的老用户 |
 
-点击它，下载本项目源码压缩包。下载到你电脑后，解压它，此时它的名字可能叫`voiceprint-api-main`
-你需要把它重命名成`voiceprint-api`。
+**老用户升级提示**：不填 `mode` 但填了 `url` 时，程序自动按 `remote` 处理，行为完全不变，无需迁移。想切到内置实现，把 `mode` 改成 `local` 即可。
 
-## 第二步， 创建数据库和表
+---
 
-声纹识别需要依赖`mysql`数据库。如果你之前已经部署`智控台`，说明你已经安装了`mysql`。你可以共用它。
+## 1、如何启用声纹识别
 
-你可以试一下在宿主机使用`telnet`命令，看看能不能正常访问`mysql`的`3306`端口。
-```
-telnet 127.0.0.1 3306
-```
-如果能访问到3306端口，请忽略以下的内容，直接进入第三步。
+### 第一步：确认模型文件
 
-如果不能访问，你需要回忆一下，你的`mysql`是怎么安装的。
+内置模式用的是 3D-Speaker 项目的 **CAM++** 说话人确认模型，导出成 ONNX 后约 **28.3MB**。
 
-如果你的mysql是通过自己使用安装包安装的，说明你的`mysql`做了网络隔离。你可能先解决访问`mysql`的`3306`端口这个问题。
-
-如果你`mysql`是通过本项目的`docker-compose_all.yml`安装的。你需要找一下你当时创建数据库的`docker-compose_all.yml`文件，修改以下的内容
-
-修改前
-```
-  xiaozhi-esp32-server-db:
-    ...
-    networks:
-      - default
-    expose:
-      - "3306:3306"
-```
-
-修改后
-```
-  xiaozhi-esp32-server-db:
-    ...
-    networks:
-      - default
-    ports:
-      - "3306:3306"
-```
-
-注意是将`xiaozhi-esp32-server-db`下面的`expose`改成`ports`。改完后，需要重新启动。以下是重启mysql的命令：
+首次启动时如果模型不存在，程序会**自动下载**到：
 
 ```
-# 进入你docker-compose_all.yml所在的文件夹，例如我的是xiaozhi-server
-cd xiaozhi-server
-docker compose -f docker-compose_all.yml down
-docker compose -f docker-compose.yml up -d
+xiaozhi-server/models/sherpa-onnx-3dspeaker-campplus-zh-cn-16k-common/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx
 ```
 
-启动完后，在宿主机再使用`telnet`命令，看看能不能正常访问`mysql`的`3306`端口。
-```
-telnet 127.0.0.1 3306
-```
-正常来说这样就可以访问的了。
+如果自动下载失败（网络问题），手动执行：
 
-## 第三步， 创建数据库和表
-如果你的宿主机，能正常访问mysql数据库，那就在mysql上创建一个名字为`voiceprint_db`的数据库和`voiceprints`表。
-
-```
-CREATE DATABASE voiceprint_db CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
-
-USE voiceprint_db;
-
-CREATE TABLE voiceprints (
-    id INT AUTO_INCREMENT PRIMARY KEY,
-    speaker_id VARCHAR(255) NOT NULL UNIQUE,
-    feature_vector LONGBLOB NOT NULL,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-    INDEX idx_speaker_id (speaker_id)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+```bash
+mkdir -p models/sherpa-onnx-3dspeaker-campplus-zh-cn-16k-common
+curl -fL https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx \
+     -o models/sherpa-onnx-3dspeaker-campplus-zh-cn-16k-common/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx
 ```
 
-## 第四步， 配置数据库连接
+> 注意：上游 Release 的 tag 拼写就是 `speaker-recongition-models`（少了 i），不是笔误。
 
-进入`voiceprint-api`文件夹，创建名字为`data`的文件夹。
+模型文件缺失时**只关闭声纹识别，不影响语音对话**——正常聊天照旧。
 
-把`voiceprint-api`根目录里的`voiceprint.yaml`，复制到`data`的文件夹，将它重命名为`.voiceprint.yaml`
+### 第二步：确认依赖已安装
 
-接下来，你需要重点配置一下`.voiceprint.yaml`里的数据库连接。
+`sherpa_onnx` 已经在 `requirements.txt` 里（本地 ASR 也在用），正常安装即可：
 
-```
-mysql:
-  host: "127.0.0.1"
-  port: 3306
-  user: "root"
-  password: "your_password"
-  database: "voiceprint_db"
+```bash
+pip install -r requirements.txt
 ```
 
-注意！由于你的声纹识别服务是使用docker部署，`host`需要填写成你`mysql所在机器的局域网ip`。
+### 第三步：修改配置
 
-注意！由于你的声纹识别服务是使用docker部署，`host`需要填写成你`mysql所在机器的局域网ip`。
+**最简化部署**：编辑 `xiaozhi-server/data/.config.yaml`，加上（或修改）`voiceprint` 段：
 
-注意！由于你的声纹识别服务是使用docker部署，`host`需要填写成你`mysql所在机器的局域网ip`。
-
-## 第五步，启动程序
-这个项目是一个很简单的项目，建议使用docker运行。不过如果你不想使用docker运行，你可以参考[这个页面](https://github.com/xinnan-tech/voiceprint-api/blob/main/README.md)使用源码运行。以下是docker运行的方法
-
-```
-# 进入本项目源码根目录
-cd voiceprint-api
-
-# 清除缓存
-docker compose -f docker-compose.yml down
-docker stop voiceprint-api
-docker rm voiceprint-api
-docker rmi ghcr.nju.edu.cn/xinnan-tech/voiceprint-api:latest
-
-# 启动docker容器
-docker compose -f docker-compose.yml up -d
-# 查看日志
-docker logs -f voiceprint-api
-```
-
-此时，日志里会输出类似以下的日志
-```
-250711 INFO-🚀 开始: 生产环境服务启动（Uvicorn），监听地址: 0.0.0.0:8005
-250711 INFO-============================================================
-250711 INFO-声纹接口地址: http://127.0.0.1:8005/voiceprint/health?key=abcd
-250711 INFO-============================================================
-```
-
-请你把声纹接口地址复制出来：
-
-由于你是docker部署，切不可直接使用上面的地址！
-
-由于你是docker部署，切不可直接使用上面的地址！
-
-由于你是docker部署，切不可直接使用上面的地址！
-
-你先把地址复制出来，放在一个草稿里，你要知道你的电脑的局域网ip是什么，例如我的电脑局域网ip是`192.168.1.25`，那么
-原来我的接口地址
-```
-http://127.0.0.1:8005/voiceprint/health?key=abcd
-
-```
-就要改成
-```
-http://192.168.1.25:8005/voiceprint/health?key=abcd
-```
-
-改好后，请使用浏览器直接访问`声纹接口地址`。当浏览器出现类似这样的代码，说明是成功了。
-```
-{"total_voiceprints":0,"status":"healthy"}
-```
-
-请你保留好修改后的`声纹接口地址`，下一步要用到。
-
-# 2、全模块部署时，怎么配置声纹识别
-
-## 第一步 配置接口
-首先，你要开启声纹识别功能。在智控台，点击顶部`参数字典`，在下拉菜单中，点击`系统功能配置`页面。在页面上勾选`声纹识别`，点击`保存配置`。即可在新建智能体的卡片上看到`声纹识别`按钮。
-
-如果你是全模块部署，使用管理员账号，登录智控台，点击顶部`参数字典`，选择`参数管理`功能。
-
-然后搜索参数`server.voice_print`，此时，它的值应该是`null`值。
-点击修改按钮，把上一步得来的`声纹接口地址`粘贴到`参数值`里。然后保存。
-
-如果能保存成功，说明一切顺利，你可以去智能体查看效果了。如果不成功，说明智控台无法访问声纹识别，很大概率是网络防火墙，或者没有填写正确的局域网ip。
-
-## 第二步 设置智能体记忆模式
-
-进入你的智能体的角色配置里，将记忆设置成`本地短期记忆`，一定要开启`上报文字+语音`。
-
-## 第三步 和你的智能体聊天
-
-将你的设备通电，然后和他用正常的语速和音调聊天。
-
-## 第四步 设置声纹
-
-在智控台，`智能体管理`页面，在智能体的面板里，有一个`声纹识别`按钮，点击它。在底部有一个`新增按钮`。就可以对某个人说的话进行声纹注册。
-在弹出的框里，`描述`这个属性建议填写上，可以是这个人的职业、性格、爱好。方便智能体对说话人进行分析和了解。
-
-## 第三步 和你的智能体聊天
-
-将你的设备通电，问它，你知道我是谁吗？如果他能回答得出，说明声纹识别功能正常。
-
-# 3、最简化部署时，怎么配置声纹识别
-
-## 第一步 配置接口
-打开 `xiaozhi-server/data/.config.yaml` 文件（如果没有需要创建），然后添加/修改以下内容：
-
-```
-# 声纹识别配置
+```yaml
 voiceprint:
-  # 声纹接口地址
-  url: 你的声纹接口地址
+  mode: local
+
+  model_dir: models/sherpa-onnx-3dspeaker-campplus-zh-cn-16k-common
+  model_file: 3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx
+  db_path: data/voiceprint/speakers.db
+  num_threads: 2
+  max_audio_ms: 6000
+  identify_timeout: 3.0
+  auto_download: true
+
   # 说话人配置：speaker_id,名称,描述
   speakers:
     - "test1,张三,张三是一个程序员"
     - "test2,李四,李四是一个产品经理"
-    - "test3,王五,王五是一个设计师"
+
+  # CAM++ 实测：同人 >0.7，异人 <0.45，不建议低于 0.45
+  similarity_threshold: 0.45
 ```
 
-把上一步得来的 `声纹接口地址` 粘贴到 `url` 里。然后保存。
+**全模块部署（智控台）**：`speakers` 列表由智控台自动下发，你不要手写。只需要在智控台做两步：
 
-`speakers` 参数依据需求添加。这里需要注意这个 `speaker_id` 参数，后面注册声纹会用到。
-
-## 第二步 注册声纹
-如果你已经启动了声纹服务，本地浏览器里访问 `http://localhost:8005/voiceprint/docs` 即可查看 API 文档，这里只说明注册声纹的 API 如何使用。
-
-注册声纹的 API 地址为 `http://localhost:8005/voiceprint/register`，请求方式为 POST。
-
-请求头需要包含 Bearer Token 认证，token 为 `声纹接口地址` 中 `?key=` 后的部分，比如如果我的声纹注册地址为 `http://127.0.0.1:8005/voiceprint/health?key=abcd`，那么我的 token 就是`abcd`。
-
-请求体包含说话人 ID（speaker_id），和 WAV 音频文件（file），请求示例如下：
+1. **开启功能**：顶部 `参数字典` → `系统功能配置` → 勾选 `声纹识别` → 保存。之后智能体卡片上会出现 `声纹识别` 按钮。
+2. **配置接口地址**：搜索参数 `server.voice_print`，把值改成：
 
 ```
-curl -X POST \
-  -H "Authorization: Bearer YOUR_ACCESS_TOKEN" \
-  -F "speaker_id=your_speaker_id_here" \
-  -F "file=@/path/to/your/file" \
-  http://localhost:8005/voiceprint/register
+http://<xiaozhi-server的局域网IP>:8003/voiceprint/health?key=<server.auth_key>
 ```
 
- 这里的 `file` 是要注册的说话人说话的音频文件， `speaker_id` 需要和第一步配置接口的 `speaker_id` 保持一致。比如说我需要注册张三的声纹，在 `.config.yaml` 中填的张三的 `speaker_id` 为 `test1`，那么我注册张三声纹的时候，请求体里填的 `speaker_id` 就是 `test1`， `file` 填的就是张三说一段话的音频文件。
+> `server.auth_key` 就是 xiaozhi-server 配置文件里 `server.auth_key` 的值。
+> 端口用 **8003**（xiaozhi-server 的 http 端口），**不是** 8005（那是 voiceprint-api 的端口）。
+> 智控台保存时会自动访问这个地址做健康检查，能看到 `healthy` 才算配置成功。
 
- ## 第三步 启动服务
+### 第四步：注册声纹
 
-启动小智服务器和声纹服务，即可正常使用。
+在智控台 `智能体管理` 页面，点开某个智能体的 `声纹识别` 按钮 → 底部 `新增` → 选一段该用户的历史对话音频 → 填姓名和描述 → 保存。
+
+注册成功后，用该设备问它：「你知道我是谁吗？」能正确叫出名字即说明生效。
+
+---
+
+## 2、工作原理
+
+```
+【每轮对话识别】
+麦克风 → VAD 切句 → PCM
+                    ├─ ASR 识别文字          ┐
+                    └─ 声纹提特征 + 底库比对  ┘ asyncio.gather 并行
+                          ↓
+                    {"speaker": "张三", "content": "今天天气怎么样"}
+                          ↓
+                    LLM（system 里注入 <speakers_info>）
+```
+
+- 特征提取用 **sherpa-onnx + CAM++**，输出 **192 维**向量，L2 归一化后存 SQLite。
+- 比对用**余弦相似度**，只在「当前智能体已注册的说话人」范围内比对，不会串到别的智能体。
+- 底库存放在 `data/voiceprint/speakers.db`（单文件 SQLite，无需 MySQL）。
+- **声纹与 ASR 并行跑**，只要声纹比 ASR 快，整体延迟几乎为零。
+
+---
+
+## 3、可调参数说明
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `mode` | `local` | `local` 内置 / `remote` 外部服务 |
+| `model_dir` | `models/sherpa-onnx-3dspeaker-campplus-zh-cn-16k-common` | 模型目录 |
+| `model_file` | `3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx` | 模型文件名 |
+| `db_path` | `data/voiceprint/speakers.db` | 底库路径 |
+| `num_threads` | `2` | 推理线程数。CPU 核多可以调大 |
+| `max_audio_ms` | `6000` | 送入模型的音频上限，超出截**末尾**片段。用于锁死单次耗时 |
+| `identify_timeout` | `3.0` | 单次识别超时（秒），超时按「未识别」处理，不拖慢对话 |
+| `auto_download` | `true` | 模型缺失时是否自动下载 |
+| `similarity_threshold` | `0.45` | 相似度阈值，见下方说明 |
+
+### 阈值怎么调（重要）
+
+在真实录音上实测的 CAM++ 相似度分布：
+
+| 关系 | 相似度 |
+|---|---|
+| 同一个人（不同录音） | **0.777** |
+| 不同的人（差距大） | 0.051 |
+| 不同的人（差距小） | 0.234 |
+| 不同的人（**最危险的情况**） | **0.411** |
+
+所以：
+
+- **低于 0.45 会把不同的人误判成同一人**（0.411 那一组就会被串）。绝对不建议设 0.4 或更低。
+- 高于 0.6 会开始拒识本人（同人 0.777，但换个麦克风/环境可能掉到 0.6 附近）。
+- **推荐 0.45 ~ 0.50**。
+
+智控台部署时，这个值也可以由参数 `server.voiceprint_similarity_threshold` 下发覆盖（数据库默认值是 0.4，**建议改成 0.45**）。
+
+---
+
+## 4、资源消耗
+
+| 项目 | 数值 |
+|---|---|
+| 模型体积 | 28.3 MB |
+| 常驻内存 | 相比 `remote` 模式**省掉**一整个容器（约 1GB）+ MySQL |
+| 单次推理（CPU，2 线程） | 3 秒音频约 200~300ms |
+| 首次加载 | 约 1~2 秒（后台预加载，不影响服务启动） |
+| 磁盘 | 新增 28MB 模型 + 一个 SQLite 文件（每人约 800 字节） |
+
+对比：内置前需要 `voiceprint-api` 容器（PyTorch + modelscope，镜像 1~2GB）+ 独立 MySQL 库，且 Docker/CPU 下单次推理可能 5 秒以上。
+
+---
+
+## 5、接口说明（供二次开发）
+
+xiaozhi-server 的 **8003 端口**提供了与 voiceprint-api 完全兼容的 4 个接口，智控台无需改动：
+
+| 方法 | 路径 | 鉴权 | 响应 |
+|---|---|---|---|
+| GET | `/voiceprint/health?key=<token>` | query `key` | `{"total_voiceprints":N,"status":"healthy"}` |
+| POST | `/voiceprint/register` | `Authorization: Bearer <token>` | `{"success":true,"msg":"已登记: <id>"}` |
+| POST | `/voiceprint/identify` | 同上 | `{"speaker_id":"<id>","score":0.77}` |
+| DELETE | `/voiceprint/{speaker_id}` | 同上 | `{"success":true,"msg":"已删除: <id>"}` |
+
+- `register` / `identify` 都是 `multipart/form-data`，字段：`speaker_id`（或 `speaker_ids`，逗号分隔）+ `file`（**.wav，最大 5MB**）。
+- `identify` **无论是否过阈值都会返回 score**（智控台靠 `score > 0.5` 判断「这个声音是否已被注册过」）。
+- token 就是 `server.auth_key` 的值。
+
+手动测试：
+
+```bash
+# 健康检查
+curl "http://127.0.0.1:8003/voiceprint/health?key=<auth_key>"
+
+# 注册
+curl -X POST -H "Authorization: Bearer <auth_key>" \
+     -F "speaker_id=test1" -F "file=@zhangsan.wav" \
+     http://127.0.0.1:8003/voiceprint/register
+
+# 识别（speaker_ids 为候选集合）
+curl -X POST -H "Authorization: Bearer <auth_key>" \
+     -F "speaker_ids=test1,test2" -F "file=@who.wav" \
+     http://127.0.0.1:8003/voiceprint/identify
+
+# 删除
+curl -X DELETE -H "Authorization: Bearer <auth_key>" \
+     http://127.0.0.1:8003/voiceprint/test1
+```
+
+---
+
+## 6、常见问题
+
+### 日志出现「未安装 sherpa_onnx：声纹识别关闭」
+```bash
+pip install sherpa_onnx
+```
+
+### 日志出现「声纹模型下载失败」
+按第一步的手动命令下载，或把已有的模型复制到 `model_dir` 下。**不影响语音对话**。
+
+### 智控台保存 `server.voice_print` 时报「声纹接口地址不能使用 localhost 或 127.0.0.1」
+智控台有校验，必须填**局域网 IP**（例如 `http://192.168.1.25:8003/...`），不能用 127.0.0.1。
+
+### 智控台保存时报「声纹接口验证失败」
+1. 确认端口是 **8003**（xiaozhi-server 的 http 端口），不是 8005；
+2. 确认 `key=` 后面就是 `server.auth_key` 的值，一字不差；
+3. 先在浏览器里直接访问该地址，能返回 `{"status":"healthy"}` 再回智控台保存；
+4. 检查防火墙是否放行 8003。
+
+### 总是返回「未知说话人」
+- 阈值太高：把 `similarity_threshold` 调到 0.45；
+- 注册音频质量差：换一段更干净、3~5 秒的音频重新注册；
+- 设备麦克风与注册音频的音量/环境差异过大：用同一设备录一段重新注册。
+
+### 把不同的人认成了同一个人
+阈值太低。确认 `similarity_threshold` 不低于 **0.45**（智控台还需检查参数 `server.voiceprint_similarity_threshold`）。
+
+### 想删掉重来
+```bash
+# 清空底库（所有已注册声纹，不可恢复）
+rm data/voiceprint/speakers.db
+```
+智控台里的记录仍会保留，需要一并删除，否则会出现「底库里没有、智控台里有」的不一致。
+
+---
+
+## 7、从 voiceprint-api 迁移过来
+
+原来用 `voiceprint-api` 的用户，迁移只需 2 步：
+
+1. 配置里 `mode` 改成 `local`（或直接删掉 `url`），模型按第一步准备好；
+2. 智控台的 `server.voice_print` 从 `http://<ip>:8005/voiceprint/health?key=abc` 改成 `http://<ip>:8003/voiceprint/health?key=<server.auth_key>`。
+
+**注意：老的声纹向量无法直接迁移**（旧的存 MySQL `voiceprints` 表，格式不同），需要在智控台重新注册一遍。一般每人 1 分钟，量不大。
+
+旧的 `voiceprint-api` 容器和 `voiceprint_db` MySQL 库在迁移完成后即可停掉删除。

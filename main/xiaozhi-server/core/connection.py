@@ -42,7 +42,7 @@ from core.providers.tts.dto.dto import ContentType, TTSMessageDTO, SentenceType
 from config.logger import setup_logging, build_module_string, create_connection_logger
 from config.manage_api_client import DeviceNotFoundException, DeviceBindException, generate_and_save_chat_title
 from core.utils.prompt_manager import PromptManager
-from core.utils.voiceprint_provider import VoiceprintProvider
+from core.utils.voiceprint_provider import create_voiceprint_provider
 from core.utils.video.session import VideoSession, RoundArtifacts
 from core.utils.video.round import build_video_round, put_round_messages
 from core.utils.util import get_system_error_response
@@ -836,11 +836,15 @@ class ConnectionHandler:
         return asr
 
     def _initialize_voiceprint(self):
-        """为当前连接初始化声纹识别"""
+        """为当前连接初始化声纹识别。
+
+        通过工厂按 voiceprint.mode 决定走内置 sherpa-onnx（local）还是
+        外部 voiceprint-api（remote）。引擎与底库是进程级单例，这里只做轻量接线。
+        """
         try:
             voiceprint_config = self.config.get("voiceprint", {})
             if voiceprint_config:
-                voiceprint_provider = VoiceprintProvider(voiceprint_config)
+                voiceprint_provider = create_voiceprint_provider(voiceprint_config)
                 if voiceprint_provider is not None and voiceprint_provider.enabled:
                     self.voiceprint_provider = voiceprint_provider
                     self.logger.bind(tag=TAG).info("声纹识别功能已在连接时动态启用")

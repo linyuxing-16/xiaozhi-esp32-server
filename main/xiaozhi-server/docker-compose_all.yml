@@ -26,6 +26,8 @@ services:
       - ./data:/opt/xiaozhi-esp32-server/data
       # 模型文件挂接，很重要
       - ./models/SenseVoiceSmall/model.pt:/opt/xiaozhi-esp32-server/models/SenseVoiceSmall/model.pt
+      # 声纹模型（CAM++）挂接：不挂载的话每次重建容器都要重新下载 28MB
+      - ./models/sherpa-onnx-3dspeaker-campplus-zh-cn-16k-common:/opt/xiaozhi-esp32-server/models/sherpa-onnx-3dspeaker-campplus-zh-cn-16k-common
 
   # manager-api和manager-web模块
   xiaozhi-esp32-server-web:

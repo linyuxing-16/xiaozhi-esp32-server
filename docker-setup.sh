@@ -320,6 +320,15 @@ else
     echo "目录xiaozhi-server/models/SenseVoiceSmall已存在，跳过创建"
 fi
 
+# 检查并创建声纹模型目录（CAM++ 说话人确认模型，约 28MB）
+VOICEPRINT_MODEL_DIR="/opt/xiaozhi-server/models/sherpa-onnx-3dspeaker-campplus-zh-cn-16k-common"
+if [ ! -d "$VOICEPRINT_MODEL_DIR" ]; then
+    mkdir -p "$VOICEPRINT_MODEL_DIR"
+    echo "已创建声纹模型目录: $VOICEPRINT_MODEL_DIR"
+else
+    echo "目录声纹模型已存在，跳过创建"
+fi
+
 echo "------------------------------------------------------------"
 echo "开始下载语音识别模型"
 # 下载模型文件
@@ -337,6 +346,20 @@ if [ ! -f "$MODEL_PATH" ]; then
     }
 else
     echo "model.pt文件已存在，跳过下载"
+fi
+
+echo "------------------------------------------------------------"
+echo "开始下载声纹识别模型（CAM++）"
+VOICEPRINT_MODEL_PATH="$VOICEPRINT_MODEL_DIR/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
+if [ ! -f "$VOICEPRINT_MODEL_PATH" ]; then
+    curl -fL --progress-bar \
+        https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx \
+        -o "$VOICEPRINT_MODEL_PATH" || {
+        echo "警告：声纹模型下载失败。不影响语音对话，仅声纹识别不可用。"
+        echo "可手动执行：curl -fL https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx -o $VOICEPRINT_MODEL_PATH"
+    }
+else
+    echo "声纹模型已存在，跳过下载"
 fi
 
 # 如果不是升级完成，才执行下载

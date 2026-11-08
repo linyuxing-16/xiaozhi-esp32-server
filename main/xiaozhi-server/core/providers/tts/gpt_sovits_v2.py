@@ -8,6 +8,17 @@ logger = setup_logging()
 
 
 class TTSProvider(TTSProviderBase):
+    def get_voice(self):
+        """当前音色：音色由参考音频决定，没有可读的音色 id。"""
+        return None
+
+    def set_voice(self, voice) -> bool:
+        """不支持运行时切换音色：音色由参考音频（ref_audio）决定。
+
+        返回 False，由调用方给出"当前音色不支持在线切换"的提示。
+        """
+        return False
+
     def __init__(self, config, delete_audio_file):
         super().__init__(config, delete_audio_file)
         self.url = config.get("url")

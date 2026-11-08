@@ -57,6 +57,26 @@ class TTSProvider(TTSProviderBase):
         else:
             self.save_path = None
 
+    def get_voice(self):
+        """当前音色：PaddleSpeech 用发音人编号 spk_id（整数）。"""
+        return str(getattr(self, "spk_id", "")) or None
+
+    def set_voice(self, voice) -> bool:
+        """切换音色：spk_id 必须是整数编号，非整数视为不支持。"""
+        if voice is None:
+            return False
+        voice = str(voice).strip()
+        if not voice:
+            return False
+        try:
+            new_spk_id = int(voice)
+        except (TypeError, ValueError):
+            return False
+        old_voice = self.get_voice()
+        self.spk_id = new_spk_id
+        logger.bind(tag=TAG).info(f"音色已切换：{old_voice} -> {new_spk_id}")
+        return True
+
     async def pcm_to_wav(self, pcm_data: bytes, sample_rate: int = 24000, num_channels: int = 1,
                          bits_per_sample: int = 16) -> bytes:
         """

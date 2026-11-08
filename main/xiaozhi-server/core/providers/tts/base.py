@@ -324,6 +324,41 @@ class TTSProviderBase(ABC):
         )
         self.audio_play_priority_thread.start()
 
+    # ---------------------------------------------------------------- 换音色
+    # 音色统一约定存在 VOICE_ATTR 指向的属性上（多数供应商是 self.voice）。
+    # 少数供应商音色存放在别处（minimax 的 voice_setting、paddle 的 spk_id 等），
+    # 由子类覆写 set_voice / get_voice 适配，调用方统一走这两个方法。
+    VOICE_ATTR = "voice"
+
+    def get_voice(self):
+        """读取当前音色（不可用时返回 None）。"""
+        return getattr(self, self.VOICE_ATTR, None)
+
+    def set_voice(self, voice) -> bool:
+        """把当前音色切换成 voice。
+
+        Returns:
+            bool: True 表示已切换；False 表示该音色不可用/当前供应商不支持切换。
+        """
+        if voice is None:
+            return False
+        voice = str(voice).strip()
+        if not voice:
+            return False
+        old_voice = self.get_voice()
+        setattr(self, self.VOICE_ATTR, voice)
+        logger.bind(tag=TAG).info(f"音色已切换：{old_voice} -> {voice}")
+        return True
+
+    def restart_stream_for_voice_switch(self) -> None:
+        """换音色后是否需要重开流式会话。
+
+        单流式/非流式供应商每句都会重新请求，天然生效，因此基类为空实现；
+        双流式供应商（如阿里百炼 CosyVoice）在 SentenceType.FIRST 时启动一次
+        WebSocket 会话并整轮复用，必须在下一句前重开会话才能换音色。
+        """
+        return None
+
     def store_tts_text(self, sentence_id, text):
         """存储指定 sentence_id 对应的文本，用于流式TTS获取正确的字幕文本
 

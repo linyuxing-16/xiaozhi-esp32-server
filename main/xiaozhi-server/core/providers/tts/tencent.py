@@ -39,6 +39,24 @@ class TTSProvider(TTSProviderBase):
         # 应用百分比调整（如果存在），否则使用公有化配置
         self._apply_percentage_params(config)
 
+    def get_voice(self):
+        """当前音色：腾讯云用整数音色编号。"""
+        voice = getattr(self, "voice", None)
+        return None if voice is None else str(voice)
+
+    def set_voice(self, voice) -> bool:
+        """切换音色：音色编号必须是整数，非整数视为不支持。"""
+        if voice is None:
+            return False
+        voice = str(voice).strip()
+        if not voice:
+            return False
+        try:
+            self.voice = int(voice)
+        except (TypeError, ValueError):
+            return False
+        return True
+
     def _get_auth_headers(self, request_body):
         """生成鉴权请求头"""
         # 获取当前UTC时间戳

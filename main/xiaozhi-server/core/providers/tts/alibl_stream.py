@@ -41,6 +41,8 @@ class TTSProvider(TTSProviderBase):
         self._monitor_task = None
         self.activate_session = False
         self.last_active_time = None
+        # 换音色后是否需要重开会话（由 restart_stream_for_voice_switch 置位）
+        self._voice_reload_pending = False
 
         # 模型和音色配置
         self.model = config.get("model", "cosyvoice-v2")
@@ -194,6 +196,9 @@ class TTSProvider(TTSProviderBase):
     async def text_to_speak(self, text, _):
         """发送文本到TTS服务进行合成"""
         try:
+            # 换音色后的第一条文本：先重开会话，让新 voice 生效
+            if getattr(self, "_voice_reload_pending", False):
+                await self._reload_session_for_voice_switch()
             if self.ws is None:
                 logger.bind(tag=TAG).warning("WebSocket连接不存在，终止发送文本")
                 return
@@ -228,6 +233,31 @@ class TTSProvider(TTSProviderBase):
                     pass
                 self.ws = None
             raise
+
+    def restart_stream_for_voice_switch(self) -> None:
+        """标记"下一次发文本前要重开会话"。
+
+        本供应商是双流式：start_session 时把 voice 一次性写进 run-task 参数，
+        整轮复用同一条 WebSocket，所以只改 self.voice 当轮不生效。
+        这里只置标志（bool 赋值，跨线程安全），真正的重开放在
+        text_to_speak()（事件循环线程）里做，避免在工具线程里操作 ws。
+        """
+        self._voice_reload_pending = True
+        logger.bind(tag=TAG).info("已请求换音色，下一句开始前重开 TTS 会话")
+
+    async def _reload_session_for_voice_switch(self) -> None:
+        """换音色后重开会话：先结束旧会话，再用新 voice 启动新会话。"""
+        self._voice_reload_pending = False
+        if not self.ws:
+            # 还没建连，start_session 会自己建立并使用最新 voice
+            return
+        session_id = getattr(self.conn, "sentence_id", None) or uuid.uuid4().hex
+        try:
+            await self.finish_session(session_id)
+        except Exception as e:
+            logger.bind(tag=TAG).warning(f"换音色时结束旧 TTS 会话失败（继续重开）: {e}")
+        await self.start_session(session_id)
+        logger.bind(tag=TAG).info(f"换音色后已重开 TTS 会话，当前音色: {self.voice}")
 
     async def start_session(self, session_id):
         """启动TTS会话"""

@@ -162,6 +162,15 @@ plugins:
       - ".wav"
       - ".p3"
     refresh_time: 300 # 刷新音乐列表的时间间隔，单位为秒
+  # 说话语言切换（change_voice_language 插件）
+  # 只切 TTS 音色，不改系统提示词；只支持「普通话」与「闽南语」两种。
+  # 值是音色 ID，也可写成 {voice: xxx, model: cosyvoice-v3-flash} 一并覆盖模型。
+  change_voice_language:
+    voices:
+      普通话: ""            # 填你账号下可用的普通话音色 ID 后生效
+      闽南语: longanmin_v3  # 闽南语女声（本仓库默认示例音色）
+    # restore=true 时恢复的音色；不填则用连接初始化时的音色
+    # default_voice: longanmin_v3
   search_from_ragflow:
     # 知识库的描述信息，方便大语言模型知道什么时候调用
     description: "当用户问xxx时，调用本方法，使用知识库中的信息回答问题"
@@ -368,6 +377,7 @@ Intent:
     # 下面是加载查天气、角色切换、加载查新闻的插件示例
     functions:
       - change_role
+      - change_voice_language       # 切换说话语言（只切 TTS 音色：普通话 / 闽南语）
       - web_search                  # 联网搜索
       - get_weather
       # - search_from_ragflow

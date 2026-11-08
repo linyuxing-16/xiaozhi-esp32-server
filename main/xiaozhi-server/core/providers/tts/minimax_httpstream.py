@@ -85,6 +85,23 @@ class TTSProvider(TTSProviderBase):
         # PCM缓冲区
         self.pcm_buffer = bytearray()
 
+    def get_voice(self):
+        """当前音色：minimax 真正生效的是 voice_setting 里的 voice_id。"""
+        return self.voice_setting.get("voice_id") or self.voice
+
+    def set_voice(self, voice) -> bool:
+        """切换音色：同时同步 self.voice 与 voice_setting["voice_id"]。"""
+        if voice is None:
+            return False
+        voice = str(voice).strip()
+        if not voice:
+            return False
+        old_voice = self.get_voice()
+        self.voice = voice
+        self.voice_setting["voice_id"] = voice
+        logger.bind(tag=TAG).info(f"音色已切换：{old_voice} -> {voice}")
+        return True
+
     async def open_audio_channels(self, conn):
         """初始化音频通道,并根据conn.sample_rate更新配置"""
         # 调用父类方法

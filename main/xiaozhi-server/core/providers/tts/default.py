@@ -13,6 +13,14 @@ class DefaultTTS(TTSProviderBase):
         if not os.path.exists(self.output_dir):
             os.makedirs(self.output_dir)
 
+    def get_voice(self):
+        """当前音色：占位 TTS 没有真实音色。"""
+        return None
+
+    def set_voice(self, voice) -> bool:
+        """占位 TTS 无法合成语音，切换音色一律返回 False。"""
+        return False
+
     def generate_filename(self):
         """生成唯一的音频文件名"""
         import uuid

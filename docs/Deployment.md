@@ -281,6 +281,7 @@ LLM:
 6、[如何开启声纹识别](./voiceprint-integration.md)<br/>
 7、[新闻插件源配置指南](./newsnow_plugin_config.md)<br/>
 8、[天气插件使用指南](./weather-integration.md)<br/>
+9、[说话语言切换（TTS 音色切换）](./voice-switch-integration.md)<br/>
 ## 语音克隆、本地语音部署相关教程
 1、[如何在智控台克隆音色](./huoshan-streamTTS-voice-cloning.md)<br/>
 2、[如何部署集成index-tts本地语音](./index-stream-integration.md)<br/>

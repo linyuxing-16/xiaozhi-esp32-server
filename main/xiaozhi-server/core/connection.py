@@ -182,6 +182,10 @@ class ConnectionHandler:
 
         # tts相关变量
         self.sentence_id = None
+        # TTS 初始化时的音色快照：供「换回原来的声音」使用
+        self._initial_tts_voice = None
+        # 当前说话语言（由 change_voice_language 工具设置，仅用于日志/排查）
+        self.tts_voice_language = None
         # 处理TTS响应没有文本返回
         self.tts_MessageText = ""
 
@@ -822,6 +826,13 @@ class ConnectionHandler:
 
         if tts is None:
             tts = DefaultTTS(self.config, delete_audio_file=True)
+
+        # 记下初始音色：说话语言切换工具的「恢复默认」依赖它
+        try:
+            self._initial_tts_voice = tts.get_voice() if hasattr(tts, "get_voice") else getattr(tts, "voice", None)
+        except Exception as e:
+            self._initial_tts_voice = None
+            self.logger.bind(tag=TAG).warning(f"读取初始 TTS 音色失败（不影响启动）: {e}")
 
         return tts
 

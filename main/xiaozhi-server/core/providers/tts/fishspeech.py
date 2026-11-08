@@ -79,6 +79,22 @@ def read_ref_text(ref_text):
 
 class TTSProvider(TTSProviderBase):
 
+    def get_voice(self):
+        """当前音色：fish-speech 由参考音频/参考 id 决定，取其 id。"""
+        return getattr(self, "reference_id", None)
+
+    def set_voice(self, voice) -> bool:
+        """切换音色：写 reference_id（fish-speech 的音色标识）。"""
+        if voice is None:
+            return False
+        voice = str(voice).strip()
+        if not voice:
+            return False
+        old_voice = self.get_voice()
+        self.reference_id = voice
+        logger.bind(tag=TAG).info(f"音色已切换：{old_voice} -> {voice}")
+        return True
+
     def __init__(self, config, delete_audio_file):
         super().__init__(config, delete_audio_file)
 

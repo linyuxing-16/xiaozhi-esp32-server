@@ -224,6 +224,41 @@ voiceprint:
   # 高于 0.6 则可能拒识本人。推荐 0.45~0.50。
   similarity_threshold: 0.45
 
+  # ---------------- 多说话人身份注入 ----------------
+  # 声纹命中后，说话人身份会**每一轮**随 user 消息一起交给大模型，
+  # 不再是"每个说话人只在首次出现时带一次"（那样第二轮起模型只能靠猜）。
+  # 以下参数全部有默认值，不写也能正常工作。
+
+  # user 消息里怎么标注说话人：
+  #   json -> {"speaker":"张三","content":"今天吃什么"}（推荐，最容易被模型解析）
+  #   text -> 张三：今天吃什么（更省 token）
+  #   none -> 不标注，退化为纯文本（等同关闭本功能）
+  turn_format: json
+
+  # 声纹没匹配到已注册的人时（返回"未知说话人"），是否也把身份标出来。
+  # true  -> {"speaker":"未知说话人","content":"..."}，模型知道"这人没认出来"
+  # false -> 直接当纯文本，模型不感知说话人概念
+  include_unknown: true
+
+  # 是否每轮在 system 提示词尾部追加 <speakers_info>（当前说话人 + 简介）。
+  # 只追加在尾部，system 前缀不变，不影响前缀缓存。
+  inject_system_identity: true
+
+  # <speakers_info> 里列谁：
+  #   current -> 只列当前说话人一行（默认，最省 token，也最不容易诱导模型点名）
+  #   full    -> 列全量花名册（旧行为，人多时很费 token）
+  #   none    -> 只写"当前说话人：X"，不带任何描述
+  roster_mode: current
+  # roster_mode=full 时最多列几个人（防止注册几十人时把 system 撑爆）
+  roster_max_speakers: 20
+
+  # 逐句声纹：一段音频里多人交替说话时，按句单独识别各自说话人。
+  # 每句要跑一次 CAM++，约 0.25 秒/句，会明显增加首字延迟。
+  # 只有真的存在"多人抢话"场景才需要打开。
+  per_sentence: false
+  # per_sentence 开启时，一轮最多处理几段（只挑最长的，短句特征不稳）
+  max_sentences: 6
+
   # ---------------- remote 模式参数（兼容老部署） ----------------
   # 声纹接口地址，形如 http://192.168.1.25:8005/voiceprint/health?key=abcd
   # 只有 mode: remote 时才会使用。

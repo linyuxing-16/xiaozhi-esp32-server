@@ -166,12 +166,19 @@ class ConnectionHandler:
         # 所以涉及到ASR的变量，需要在这里定义，属于connection的私有变量
         self.asr_audio = []  # 存储PCM帧列表，供VAD和ASR共享
         self.asr_audio_queue = queue.Queue()
-        self.current_speaker = None  # 存储当前说话人
-        self.introduced_speakers = set()  # 已"首次引入"的说话人，控制只在首轮带名字
-        self.system_introduced_speakers = set()  # 已在 system 注入过身份的说话人，控制 system 身份只首轮出现
+        # 仅供日志/上报使用；**不得**作为大模型的身份来源（存疑的共享可变状态）
+        # 身份走 startToChat -> conn.chat(speaker=...) 的显式参数链
+        self.current_speaker = None
 
         # llm相关变量
         self.dialogue = Dialogue()
+        # 说话人相关配置（turn_format / roster_mode / per_sentence 等），全部有默认值
+        from core.utils.multi_speaker import get_speaker_options
+
+        self.speaker_options = get_speaker_options(self.config.get("voiceprint", {}))
+        self.dialogue.turn_format = self.speaker_options["turn_format"]
+        # 保护"追加本轮 user 消息 + 快照 messages"这一临界区，避免抢话时消息顺序错乱
+        self._turn_lock = threading.Lock()
 
         # tts相关变量
         self.sentence_id = None
@@ -1120,7 +1127,12 @@ class ConnectionHandler:
         # 更新系统prompt至上下文
         self.dialogue.update_system_message(self.prompt)
 
-    def chat(self, query, depth=0):
+    def chat(self, query, depth=0, speaker=None):
+        """与大模型对话。
+
+        speaker: 本轮说话人（声纹识别结果）。由调用链显式传入，
+        不再从 self.current_speaker 读——那是跨线程共享字段，抢话时会串号。
+        """
         # 保存当前任务的sentence_id到局部变量，避免被新任务覆盖
         current_sentence_id = None
 
@@ -1132,7 +1144,9 @@ class ConnectionHandler:
             current_sentence_id = str(uuid.uuid4().hex)
             self.sentence_id = current_sentence_id  # 更新共享属性
             # 把本轮视频拼进消息字典（小智输出段在用户说话段之前，索引严格更小）
-            self._put_user_message_with_video(query)
+            # 加锁：保证"追加本轮 user 消息"与后续 messages 快照的原子性
+            with self._turn_lock:
+                self._put_user_message_with_video(query, speaker=speaker)
             self.tts.tts_text_queue.put(
                 TTSMessageDTO(
                     sentence_id=current_sentence_id,
@@ -1187,30 +1201,26 @@ class ConnectionHandler:
                 )
                 memory_str = future.result()
 
-            # 仅在该说话人首次出现时把身份注入 system，之后靠对话历史首轮保留，
-            # 避免每轮在 system 重复出现名字诱导模型反复称呼
-            speaker_for_system = None
-            cs = (self.current_speaker or "").strip()
-            if cs and cs != "未知说话人" and cs not in self.system_introduced_speakers:
-                self.system_introduced_speakers.add(cs)
-                speaker_for_system = cs
+            # 本轮说话人：优先用显式入参；递归调用（query 为 None）沿用外层身份
+            speaker_for_system = speaker
+            if speaker_for_system is None and query is None:
+                speaker_for_system = getattr(self, "_current_turn_speaker", None)
+            elif depth == 0:
+                self._current_turn_speaker = speaker_for_system
+
+            # messages 快照也在锁内取，避免另一轮在"追加消息"和"快照"之间插入
+            with self._turn_lock:
+                messages = self.dialogue.get_llm_dialogue_with_memory(
+                    memory_str, self.config.get("voiceprint", {}), speaker_for_system
+                )
 
             if self.intent_type == "function_call" and functions is not None:
                 # 使用支持functions的streaming接口
                 llm_responses = self.llm.response_with_functions(
-                    self.session_id,
-                    self.dialogue.get_llm_dialogue_with_memory(
-                        memory_str, self.config.get("voiceprint", {}), speaker_for_system
-                    ),
-                    functions=functions,
+                    self.session_id, messages, functions=functions
                 )
             else:
-                llm_responses = self.llm.response(
-                    self.session_id,
-                    self.dialogue.get_llm_dialogue_with_memory(
-                        memory_str, self.config.get("voiceprint", {}), speaker_for_system
-                    ),
-                )
+                llm_responses = self.llm.response(self.session_id, messages)
         except Exception as e:
             self.logger.bind(tag=TAG).error(f"LLM 处理出错 {query}: {e}")
             return None
@@ -1653,14 +1663,17 @@ class ConnectionHandler:
             return f"[图片{len(image_paths)}张] {head}{suffix}"
         return str(video_path)
 
-    def _put_user_message_with_video(self, query):
+    def _put_user_message_with_video(self, query, speaker=None):
         """写用户消息；有视频时拆成两条（小智输出段在前、用户说话段在后）。
 
         小智输出段的消息在消息列表中的索引号必须小于用户说话段，因此必须先 put 小智输出段。
         两条都是 user 角色（作为模型的多模态上下文），小智输出段的文本带明确标注。
+
+        speaker 只挂在"用户说话段"上：小智输出段是设备自己播放时的画面，
+        不代表任何人在说话。
         """
         artifacts = self._build_video_round()
-        put_round_messages(self.dialogue, query, artifacts)
+        put_round_messages(self.dialogue, query, artifacts, speaker=speaker)
 
     def clearSpeakStatus(self):
         self.client_is_speaking = False

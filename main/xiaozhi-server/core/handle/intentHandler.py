@@ -17,14 +17,15 @@ from core.providers.tts.dto.dto import TTSMessageDTO, SentenceType
 TAG = __name__
 
 
-async def handle_user_intent(conn: "ConnectionHandler", text):
-    # 预处理输入文本，处理可能的JSON格式
+async def handle_user_intent(conn: "ConnectionHandler", text, speaker=None):
+    # 预处理输入文本，处理可能的JSON格式（兼容旧调用）
     try:
         if text.strip().startswith("{") and text.strip().endswith("}"):
             parsed_data = json.loads(text)
             if isinstance(parsed_data, dict) and "content" in parsed_data:
                 text = parsed_data["content"]  # 提取content用于意图分析
-                conn.current_speaker = parsed_data.get("speaker")  # 保留说话人信息
+                if speaker is None:
+                    speaker = parsed_data.get("speaker")  # 保留说话人信息
     except (json.JSONDecodeError, TypeError):
         pass
 
@@ -47,7 +48,7 @@ async def handle_user_intent(conn: "ConnectionHandler", text):
     # 会话开始时生成sentence_id
     conn.sentence_id = str(uuid.uuid4().hex)
     # 处理各种意图
-    return await process_intent_result(conn, intent_result, text)
+    return await process_intent_result(conn, intent_result, text, speaker=speaker)
 
 
 async def check_direct_exit(conn: "ConnectionHandler", text):
@@ -81,7 +82,7 @@ async def analyze_intent_with_llm(conn: "ConnectionHandler", text):
 
 
 async def process_intent_result(
-    conn: "ConnectionHandler", intent_result, original_text
+    conn: "ConnectionHandler", intent_result, original_text, speaker=None
 ):
     """处理意图识别结果"""
     try:
@@ -103,7 +104,9 @@ async def process_intent_result(
                 conn.client_abort = False
 
                 def process_context_result():
-                    conn.dialogue.put(Message(role="user", content=original_text))
+                    conn.dialogue.put(
+                        Message(role="user", content=original_text, speaker=speaker)
+                    )
 
                     from core.utils.current_time import get_current_time_info
 
@@ -112,10 +115,13 @@ async def process_intent_result(
                     )
 
                     # 构建带上下文的基础提示
+                    speaker_hint = (
+                        f"当前说话人：{speaker}\n" if speaker else ""
+                    )
                     context_prompt = f"""当前时间：{current_time}
                                         今天日期：{today_date} ({today_weekday})
                                         今天农历：{lunar_date}
-
+                                        {speaker_hint}
                                         请根据以上信息回答用户的问题：{original_text}"""
 
                     # 使用异步调用避免阻塞事件循环，影响其他设备的音频播放
@@ -164,7 +170,9 @@ async def process_intent_result(
 
             # 使用executor执行函数调用和结果处理
             def process_function_call():
-                conn.dialogue.put(Message(role="user", content=original_text))
+                conn.dialogue.put(
+                    Message(role="user", content=original_text, speaker=speaker)
+                )
                 
                 # 工具调用超时时间
                 tool_call_timeout = int(conn.config.get("tool_call_timeout", 30))

@@ -115,6 +115,53 @@ http://<xiaozhi-server的局域网IP>:8003/voiceprint/health?key=<server.auth_ke
 
 ---
 
+## 2.1、多说话人：身份是**每一轮**都带的
+
+改造前，每个说话人只在**首次出现**时带一次名字，之后降级为纯文本。结果是张三第 2 次说话起，
+历史里就是一句没有归属的「那我什么时候回来」，模型只能猜是谁说的；而且 `<speakers_info>`
+只活在当轮请求里，下一轮就没了。
+
+现在改成：
+
+| 位置 | 行为 |
+|---|---|
+| user 消息 | **每一轮**都带说话人：`{"speaker":"张三","content":"今天吃什么"}` |
+| system 提示词尾部 | **每一轮**追加 `<speakers_info>`，默认只列当前说话人（`roster_mode: current`） |
+| 一段音频里多人交替 | 正文逐句分行，每行一个说话人（需开 `per_sentence`） |
+| 记忆总结 | `User(张三): ...`，跨会话也能知道「谁说过什么」 |
+
+一段音频里两人交替的例子（`per_sentence: true` 且 ASR 有句级时间戳时）：
+
+```
+{"speaker":"张三","content":"我下周要出差。"}
+{"speaker":"李四","content":"他出差我能放假吗？"}
+```
+
+连续同一个人的多句会自动合并成一行，不会一句一行地浪费 token。
+
+**身份不再依赖 `conn.current_speaker`**：那是跨线程共享字段，抢话时会把张三的话标成李四。
+现在走 `startToChat(..., speaker=...) → chat(..., speaker=...) → Message(speaker=...)` 的显式参数链。
+
+### 新增的配置项
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `turn_format` | `json` | user 消息怎么标注：`json` / `text`（`张三：…`）/ `none`（关） |
+| `include_unknown` | `true` | 没认出来时是否也标 `{"speaker":"未知说话人",…}` |
+| `inject_system_identity` | `true` | 每轮是否在 system 尾部追加 `<speakers_info>` |
+| `roster_mode` | `current` | `current`（只列当前人）/ `full`（全量）/ `none`（不列描述） |
+| `roster_max_speakers` | `20` | `full` 模式下的名单上限 |
+| `per_sentence` | `false` | 逐句声纹（多人抢话才需要，约 +0.25s/句） |
+| `max_sentences` | `6` | 逐句模式下一轮最多识别几句（只挑最长的） |
+
+**全部有默认值**，`data/.config.yaml` 一个字不改也能享受新行为。
+
+> 逐句识别依赖 ASR 的**句级时间戳**。当前只有 `mock_asr` 声明了
+> `supports_sentence_timestamp`；`Qwen3ASRFlash` 等适配器没有，系统会按字符比例
+> 估算切分，边界只能是"尽力而为"，因此默认关闭。
+
+---
+
 ## 3、可调参数说明
 
 | 参数 | 默认值 | 说明 |
@@ -228,6 +275,21 @@ pip install sherpa_onnx
 
 ### 把不同的人认成了同一个人
 阈值太低。确认 `similarity_threshold` 不低于 **0.45**（智控台还需检查参数 `server.voiceprint_similarity_threshold`）。
+
+### 模型把张三说的话记成李四说的
+1. 先确认不是**多人抢话**：如果张三说完李四立刻接话，VAD 可能把两句切成同一段，整段只能标一个人。打开逐句识别：`voiceprint.per_sentence: true`；
+2. 检查历史里的 user 消息是不是每轮都带 `{"speaker":"..."}`。若从第二轮起变成纯文本，说明拿到的是旧版本（旧实现只在每人首次出现时带一次名字）；
+3. 逐句识别依赖 ASR 的句级时间戳，当前 `Qwen3ASRFlash` 不提供，只能按字符比例估算切分——边界可能偏，属正常现象。
+
+### 逐句识别太慢（首字延迟变长）
+`per_sentence` 是逐句跑 CAM++，约 0.25 秒/句。按需调小：
+- `voiceprint.per_sentence: false`（默认，只有一段音频里确实多人交替时才需要）；
+- 或把 `voiceprint.max_sentences` 从 6 调到 3（只识别最长的几句，其余沿用整段身份）。
+
+### 说话人信息太费 token
+- `voiceprint.turn_format: text` → `张三：今天吃什么`，比 JSON 更短；
+- `voiceprint.roster_mode: current`（默认）只列当前说话人；若曾改成 `full`，改回来；
+- `voiceprint.inject_system_identity: false` 可完全关掉 system 里的 `<speakers_info>`（user 消息仍带说话人）。
 
 ### 想删掉重来
 ```bash

@@ -16,6 +16,7 @@ from core.utils.voiceprint.provider import (
     UNKNOWN_SPEAKER,
     LocalVoiceprintProvider,
     create_voiceprint_provider,
+    slice_wav_segment,
 )
 
 
@@ -177,3 +178,118 @@ def test_factory_local_returns_none_when_engine_missing(monkeypatch):
 
 class _DisabledProvider:
     enabled = False
+
+
+# ------------------------------------------------ 逐句识别 identify_segments
+def _wav_bytes(duration_ms: int = 2000, sample_rate: int = 16000) -> bytes:
+    """造一段静音 16bit 单声道 PCM WAV。"""
+    import io
+    import struct
+    import wave
+
+    frames = int(sample_rate * duration_ms / 1000)
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(sample_rate)
+        handle.writeframes(struct.pack("<" + "h" * frames, *([0] * frames)))
+    return buffer.getvalue()
+
+
+def test_slice_wav_segment_returns_valid_wav():
+    import io
+    import wave
+
+    chunk = slice_wav_segment(_wav_bytes(2000), 500, 1200)
+    assert chunk
+    with wave.open(io.BytesIO(chunk), "rb") as handle:
+        assert handle.getframerate() == 16000
+        assert handle.getnframes() == int(16000 * 0.7)
+
+
+def test_slice_wav_segment_rejects_bad_ranges():
+    data = _wav_bytes(1000)
+    assert slice_wav_segment(data, 800, 200) is None
+    assert slice_wav_segment(b"", 0, 100) is None
+    assert slice_wav_segment(b"not a wav", 0, 100) is None
+
+
+def test_identify_segments_maps_each_sentence():
+    class _PerSegmentDB:
+        """前 1.2s 判成张三，之后判成李四。"""
+
+        def __init__(self):
+            self.count_calls = 0
+
+        def count(self):
+            return 2
+
+        def match(self, embedding, candidate_ids=None, threshold=0.45):
+            self.count_calls += 1
+            return ("spk_a" if self.count_calls == 1 else "spk_b", 0.9)
+
+    provider = _make_provider(_FakeEngine(), _PerSegmentDB())
+    provider.speaker_map = {
+        "spk_a": {"name": "张三", "description": ""},
+        "spk_b": {"name": "李四", "description": ""},
+    }
+    segments = [
+        {"index": 1, "start_ms": 0, "end_ms": 1200},
+        {"index": 2, "start_ms": 1200, "end_ms": 2400},
+    ]
+    result = asyncio.run(provider.identify_segments(_wav_bytes(2400), segments))
+    assert result[1] == "张三"
+    assert result[2] == "李四"
+
+
+def test_identify_segments_limits_to_longest_segments():
+    provider = _make_provider(_FakeEngine(), _FakeDB("spk_a", 0.9))
+    segments = [
+        {"index": 1, "start_ms": 0, "end_ms": 400},
+        {"index": 2, "start_ms": 400, "end_ms": 2400},
+        {"index": 3, "start_ms": 2400, "end_ms": 2800},
+    ]
+    result = asyncio.run(
+        provider.identify_segments(_wav_bytes(3000), segments, max_segments=1)
+    )
+    assert list(result.keys()) == [2], "只应处理最长的那一段"
+
+
+def test_identify_segments_ignores_invalid_ranges():
+    provider = _make_provider(_FakeEngine(), _FakeDB("spk_a", 0.9))
+    segments = [
+        {"index": 1, "start_ms": 900, "end_ms": 100},
+        {"index": 2, "start_ms": 0, "end_ms": 0},
+    ]
+    assert asyncio.run(provider.identify_segments(_wav_bytes(1000), segments)) == {}
+
+
+def test_identify_segments_returns_empty_when_disabled():
+    provider = _make_provider(_FakeEngine(), _FakeDB())
+    provider.enabled = False
+    result = asyncio.run(
+        provider.identify_segments(_wav_bytes(1000), [{"index": 1, "start_ms": 0, "end_ms": 900}])
+    )
+    assert result == {}
+
+
+def test_identify_segments_degrades_on_engine_error():
+    provider = _make_provider(_FakeEngine(raise_exc=RuntimeError("boom")), _FakeDB())
+    result = asyncio.run(
+        provider.identify_segments(
+            _wav_bytes(1000), [{"index": 1, "start_ms": 0, "end_ms": 900}]
+        )
+    )
+    assert result == {}, "单句失败必须降级为空，不影响主链路"
+
+
+def test_base_provider_identify_segments_returns_empty():
+    from core.utils.voiceprint.provider import VoiceprintProviderBase
+
+    class _P(VoiceprintProviderBase):
+        async def identify_speaker(self, audio_data, session_id):
+            return None
+
+    provider = _P()
+    assert asyncio.run(provider.identify_segments(b"", [])) == {}

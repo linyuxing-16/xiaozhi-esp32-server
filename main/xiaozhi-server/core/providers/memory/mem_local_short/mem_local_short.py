@@ -162,7 +162,13 @@ class MemoryProvider(MemoryProviderBase):
                 pass
 
             if msg.role == "user":
-                msgStr += f"User: {content}\n"
+                # 带说话人：多说话人场景下记忆里也要能区分"谁说过什么"
+                from core.utils.multi_speaker import format_memory_line
+
+                msgStr += (
+                    format_memory_line("user", getattr(msg, "speaker", None), content)
+                    + "\n"
+                )
             elif msg.role == "assistant":
                 msgStr += f"Assistant: {content}\n"
         if self.short_memory and len(self.short_memory) > 0:

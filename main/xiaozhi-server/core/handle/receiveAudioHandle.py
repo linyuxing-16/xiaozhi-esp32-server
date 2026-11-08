@@ -1,5 +1,4 @@
 import time
-import json
 import asyncio
 from typing import TYPE_CHECKING
 
@@ -56,40 +55,35 @@ async def resume_vad_detection(conn: "ConnectionHandler"):
     conn.just_woken_up = False
 
 
-async def startToChat(conn: "ConnectionHandler", text):
-    # 检查输入是否是JSON格式（包含说话人信息）
-    speaker_name = None
-    actual_text = text
+async def startToChat(conn: "ConnectionHandler", text, speaker=None, sentences=None):
+    """进入一轮对话。
 
-    try:
-        # 尝试解析JSON格式的输入
-        if text.strip().startswith("{") and text.strip().endswith("}"):
-            data = json.loads(text)
-            if "speaker" in data and "content" in data:
-                speaker_name = data["speaker"]
-                actual_content = data["content"]
-                conn.logger.bind(tag=TAG).info(f"解析到说话人信息: {speaker_name}")
+    speaker: 本轮说话人（声纹识别结果）。传 None 表示未识别/未启用。
+    sentences: 可选，一段音频里的逐句识别结果；出现多人时渲染成多行 JSON。
 
-                # 仅在该说话人首次出现时保留 {"speaker":...} JSON，让模型自然称呼一次；
-                # 后续轮降为纯文本，避免每轮重复出现名字诱导模型反复称呼
-                if speaker_name not in conn.introduced_speakers:
-                    conn.introduced_speakers.add(speaker_name)
-                    actual_text = text
-                else:
-                    actual_text = actual_content
-            elif "content" in data:
-                # FunASR 等返回 {"content","language","emotion"}：只把识别正文交给 LLM，
-                # 否则整段 JSON 会进入对话历史
-                actual_text = data["content"]
-    except (json.JSONDecodeError, KeyError):
-        # 如果解析失败，继续使用原始文本
-        pass
+    说话人**每一轮**都会随 user 消息带给大模型，不再"只在首次出现时带一次"
+    ——那样从第二轮起历史里就是无归属纯文本，模型只能靠猜。
+    """
+    from core.utils.multi_speaker import (
+        extract_speaker_and_content,
+        format_turn_sentences,
+        normalize_speaker,
+    )
 
-    # 保存说话人信息到连接对象
+    conn_options = getattr(conn, "speaker_options", None) or {}
+    turn_format = conn_options.get("turn_format", "json")
+    include_unknown = conn_options.get("include_unknown", True)
+
+    # 兼容旧调用：text 里可能带着 {"speaker": ..., "content": ...}
+    parsed_speaker, actual_text = extract_speaker_and_content(text)
+    if parsed_speaker and not speaker:
+        speaker = parsed_speaker
+    speaker_name = normalize_speaker(speaker, include_unknown=include_unknown)
     if speaker_name:
-        conn.current_speaker = speaker_name
-    else:
-        conn.current_speaker = None
+        conn.logger.bind(tag=TAG).info(f"本轮说话人: {speaker_name}")
+
+    # 仅供日志/上报/兼容使用，不再作为大模型的身份来源
+    conn.current_speaker = speaker_name
 
     if conn.need_bind:
         await check_bind_device(conn)
@@ -107,8 +101,27 @@ async def startToChat(conn: "ConnectionHandler", text):
     if conn.client_is_speaking and conn.client_listen_mode != "manual":
         await handleAbortMessage(conn)
 
+    # 逐句识别出"多人"时，正文本身就要逐句带名字，此时不再额外包一层
+    # （否则会变成 {"speaker":"张三","content":"{\"speaker\":...}"}）。
+    # 只有单人时，才把身份交给 Dialogue 在发送时统一渲染。
+    chat_text = actual_text
+    speaker_for_turn = speaker_name
+    if sentences:
+        rendered = format_turn_sentences(sentences, speaker_name, turn_format)
+        speakers_in_turn = {
+            normalize_speaker(
+                (s.get("voiceprint_id") if isinstance(s, dict) else getattr(s, "voiceprint_id", None))
+                or speaker_name,
+                include_unknown=True,
+            )
+            for s in sentences
+        }
+        if rendered and len(speakers_in_turn) > 1:
+            chat_text = rendered
+            speaker_for_turn = None
+
     # 首先进行意图分析，使用实际文本内容
-    intent_handled = await handle_user_intent(conn, actual_text)
+    intent_handled = await handle_user_intent(conn, actual_text, speaker=speaker_name)
 
     if intent_handled:
         # 如果意图已被处理，不再进行聊天
@@ -120,7 +133,7 @@ async def startToChat(conn: "ConnectionHandler", text):
     # 准备开始新会话
     conn.client_abort = False
 
-    conn.executor.submit(conn.chat, actual_text)
+    conn.executor.submit(conn.chat, chat_text, 0, speaker_for_turn)
 
 
 async def no_voice_close_connect(conn: "ConnectionHandler", have_voice):

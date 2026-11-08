@@ -285,13 +285,71 @@ class ASRProviderBase(ABC):
                 enqueue_asr_report(conn, enhanced_text, audio_snapshot)
                 # 把 ASR 结果归一化为 编号/内容/声纹id/时间[xx,xx]
                 _normalize_asr_for_video(conn, raw_text, combined_pcm_data, speaker_name)
+                # 逐句声纹（可选）：一段音频里多人交替时，给每句补上各自的说话人
+                sentences = await self._identify_sentences(conn, wav_data, speaker_name)
                 # 使用自定义模块进行上报
-                await startToChat(conn, enhanced_text)
+                await startToChat(
+                    conn,
+                    content_for_length_check,
+                    speaker=speaker_name,
+                    sentences=sentences,
+                )
         except Exception as e:
             logger.bind(tag=TAG).error(f"处理语音停止失败: {e}")
             import traceback
 
             logger.bind(tag=TAG).debug(f"异常详情: {traceback.format_exc()}")
+
+    async def _identify_sentences(self, conn, wav_data: bytes, speaker_name: str):
+        """逐句声纹（可选）：给一段音频里的每句补上说话人。
+
+        默认关闭（voiceprint.per_sentence）。开启后每句跑一次 CAM++，约 0.25s/句，
+        会叠加首字延迟，只在需要"多人抢话"的场景打开。
+
+        任何异常都返回 None（表示不启用逐句），对话主链路不受影响。
+        """
+        try:
+            options = getattr(conn, "speaker_options", None) or {}
+            if not options.get("per_sentence"):
+                return None
+            if not wav_data or conn.voiceprint_provider is None:
+                return None
+            asr_result = getattr(conn, "video_asr_result", None)
+            sentences = getattr(asr_result, "sentences", None)
+            if not sentences:
+                return None
+            identify = getattr(conn.voiceprint_provider, "identify_segments", None)
+            if identify is None:
+                return None
+            segments = [
+                {
+                    "index": sentence.index,
+                    "text": sentence.text,
+                    "start_ms": int(sentence.time[0]),
+                    "end_ms": int(sentence.time[1]),
+                }
+                for sentence in sentences
+            ]
+            mapping = await identify(
+                wav_data, segments, max_segments=options.get("max_sentences", 6)
+            )
+            if not mapping:
+                return None
+            resolved = []
+            for sentence in sentences:
+                item = {
+                    "text": sentence.text,
+                    "voiceprint_id": mapping.get(sentence.index) or speaker_name,
+                }
+                resolved.append(item)
+            logger.bind(tag=TAG).debug(
+                f"逐句声纹完成: {len(resolved)} 句，"
+                f"{len({item['voiceprint_id'] for item in resolved})} 个说话人"
+            )
+            return resolved
+        except Exception as exc:  # noqa: BLE001 - 逐句失败必须降级
+            logger.bind(tag=TAG).warning(f"逐句声纹失败（降级为整段身份）: {exc}")
+            return None
 
     def _build_enhanced_text(self, text: str, speaker_name: Optional[str]) -> str:
         """构建包含说话人信息的文本（仅用于纯文本ASR）"""

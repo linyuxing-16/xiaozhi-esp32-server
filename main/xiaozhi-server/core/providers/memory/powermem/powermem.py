@@ -180,7 +180,18 @@ class MemoryProvider(MemoryProviderBase):
                         # If parsing fails, use original content
                         pass
 
-                    messages.append({"role": message.role, "content": content})
+                    from core.utils.multi_speaker import format_memory_content
+
+                    messages.append(
+                        {
+                            "role": message.role,
+                            "content": format_memory_content(
+                                message.role,
+                                getattr(message, "speaker", None),
+                                content,
+                            ),
+                        }
+                    )
 
                 # Add memory using PowerMem SDK
                 if self.enable_user_profile:

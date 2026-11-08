@@ -21,15 +21,18 @@ def put_round_messages(
     dialogue: Dialogue,
     query: str,
     artifacts: Optional[RoundArtifacts],
+    speaker: Optional[str] = None,
 ) -> None:
     """写入本轮消息。
 
     小智输出段（设备输出音频时段）的消息在消息列表中的索引必须小于用户说话段。
     因此先 put 小智输出段，再 put 用户说话段。两条都是 user 角色，代表模型要看的画面上下文。
     没有视频（也没有短视频兜底图片）时退化为单条普通 user 消息。
+
+    speaker 只挂在用户说话段上（小智输出段画面里没有人说话，不代表任何身份）。
     """
     if artifacts is None or not artifacts.has_video:
-        dialogue.put(Message(role="user", content=query))
+        dialogue.put(Message(role="user", content=query, speaker=speaker))
         return
 
     # 短视频兜底时 attachments() 给的是 image 块，长视频是 video 块，这里不区分；
@@ -52,6 +55,7 @@ def put_round_messages(
             Message(
                 role="user",
                 content=query,
+                speaker=speaker,
                 attachments=artifacts.media_attachments(
                     "user",
                     artifacts.user_video,
@@ -61,7 +65,7 @@ def put_round_messages(
             )
         )
     else:
-        dialogue.put(Message(role="user", content=query))
+        dialogue.put(Message(role="user", content=query, speaker=speaker))
 
 
 def build_video_round(video_session: Optional[VideoSession], asr_result) -> Optional[RoundArtifacts]:

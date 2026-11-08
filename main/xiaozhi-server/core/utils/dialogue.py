@@ -14,6 +14,7 @@ class Message:
             tool_call_id=None,
             is_temporary=False,
             attachments: list = None,
+            speaker: str = None,
     ):
         self.uniq_id = uniq_id if uniq_id is not None else str(uuid.uuid4())
         self.role = role
@@ -24,6 +25,9 @@ class Message:
         # 多模态附件（用户说话段 + 小智输出段）：形如
         # {"type": "video", "kind": "user"|"tts", "path": "...", "analysis": {...}}
         self.attachments = attachments or []
+        # 本句说话人（声纹识别结果）。只在发送给大模型时渲染成
+        # {"speaker": ..., "content": ...}，历史里仍保留纯文本正文。
+        self.speaker = speaker
 
 
 class Dialogue:
@@ -31,6 +35,8 @@ class Dialogue:
         self.dialogue: List[Message] = []
         # 获取当前时间
         self.current_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        # user 消息里标注说话人的格式：json / text / none（见 multi_speaker 模块）
+        self.turn_format = "json"
 
     def put(self, message: Message):
         self.dialogue.append(message)
@@ -55,11 +61,27 @@ class Dialogue:
             dialogue.append(
                 {
                     "role": m.role,
-                    "content": build_content_blocks(m.content or "", m.attachments),
+                    "content": build_content_blocks(
+                        self._render_content(m), m.attachments
+                    ),
                 }
             )
         else:
-            dialogue.append({"role": m.role, "content": m.content})
+            dialogue.append({"role": m.role, "content": self._render_content(m)})
+
+    def _render_content(self, m):
+        """user 消息带说话人时渲染成 {"speaker": ..., "content": ...}。
+
+        渲染发生在"发给大模型"这一刻，不在落库时：历史里始终是纯文本，
+        改动 turn_format / 模板都不会污染已积累的对话。
+        """
+        content = m.content
+        speaker = getattr(m, "speaker", None)
+        if not speaker or m.role != "user":
+            return content
+        from core.utils.multi_speaker import format_turn_content
+
+        return format_turn_content(speaker, content or "", self.turn_format)
 
     def get_llm_dialogue(self) -> List[Dict[str, str]]:
         # 直接调用get_llm_dialogue_with_memory，传入None作为memory_str
@@ -134,29 +156,32 @@ class Dialogue:
                     flags=re.DOTALL,
                 )
 
-            # 追加说话人信息
+            # 追加说话人信息：每轮都注入（而不是只在首轮），否则下一轮请求里
+            # 既没有 speakers_info、user 消息又没名字，模型完全不知道谁在说话。
+            # 仍然只追加在 system 尾部，system 前缀不变，不影响前缀缓存。
             try:
-                current_speaker_name = (current_speaker or "").strip()
-                # 仅在本轮注入了有效身份时才输出 speakers_info，避免列表里的名字每轮
-                # 重复出现诱导模型反复称呼；后续轮不再注入身份，靠对话历史首轮保留
-                if current_speaker_name and current_speaker_name != "未知说话人":
-                    speakers = voiceprint_config.get("speakers", [])
-                    speakers_info = "\n<speakers_info>"
-                    speakers_info += f"\n当前说话人：{current_speaker_name}"
-                    for speaker_str in speakers:
-                        try:
-                            parts = speaker_str.split(",", 2)
-                            if len(parts) >= 2:
-                                name = parts[1].strip()
-                                description = (
-                                    parts[2].strip() if len(parts) >= 3 else ""
-                                )
-                                speakers_info += f"\n- {name}：{description}"
-                        except:
-                            pass
-                    speakers_info += "\n</speakers_info>"
-                    full_prompt += speakers_info
-            except:
+                from core.utils.multi_speaker import build_speakers_info
+
+                voiceprint_cfg = (
+                    voiceprint_config if isinstance(voiceprint_config, dict) else {}
+                )
+                options = {
+                    "roster_mode": voiceprint_cfg.get("roster_mode") or "current",
+                    "roster_max_speakers": voiceprint_cfg.get(
+                        "roster_max_speakers", 20
+                    ),
+                }
+                inject = voiceprint_cfg.get("inject_system_identity", True)
+                if inject in (True, "true", "True", 1, "1"):
+                    speakers_info = build_speakers_info(
+                        current_speaker,
+                        voiceprint_cfg.get("speakers", []),
+                        roster_mode=options["roster_mode"],
+                        roster_max_speakers=options["roster_max_speakers"],
+                    )
+                    if speakers_info:
+                        full_prompt += "\n" + speakers_info
+            except Exception:
                 pass
 
             dialogue.append({"role": "system", "content": full_prompt})

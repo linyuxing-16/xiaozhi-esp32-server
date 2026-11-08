@@ -32,8 +32,61 @@ class VoiceprintProviderBase:
     ) -> Optional[str]:  # pragma: no cover - 抽象
         raise NotImplementedError
 
+    async def identify_segments(
+        self,
+        wav_bytes: bytes,
+        segments,
+        max_segments: int = 6,
+    ) -> Dict[int, Optional[str]]:
+        """逐句识别：给每一句音频单独跑一次声纹。
+
+        segments: [{"index": 1, "start_ms": 0, "end_ms": 1200, "text": "..."}]
+        返回: {句子 index: 说话人名 或 None}；不支持时返回空 dict（默认实现）。
+
+        默认空实现——远程接口只提供整段识别，不支持时上层会退化为整段身份。
+        """
+        return {}
+
     def close(self) -> None:  # pragma: no cover - 默认无资源可释放
         pass
+
+
+def slice_wav_segment(
+    wav_bytes: bytes, start_ms: int, end_ms: int
+) -> Optional[bytes]:
+    """按毫秒区间从一个 PCM WAV 里切出一段，返回新的 WAV 字节。
+
+    只用标准库 wave，不引入 ffmpeg / soundfile。区间非法或过短时返回 None。
+    """
+    import io
+    import wave
+
+    if not wav_bytes:
+        return None
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as source:
+            channels = source.getnchannels()
+            sample_width = source.getsampwidth()
+            sample_rate = source.getframerate()
+            total_frames = source.getnframes()
+            start_frame = max(0, int(int(start_ms) * sample_rate / 1000))
+            end_frame = min(total_frames, int(int(end_ms) * sample_rate / 1000))
+            if end_frame <= start_frame:
+                return None
+            source.setpos(start_frame)
+            frames = source.readframes(end_frame - start_frame)
+    except Exception:  # noqa: BLE001 - 坏音频只降级
+        return None
+
+    if not frames:
+        return None
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as target:
+        target.setnchannels(channels)
+        target.setsampwidth(sample_width)
+        target.setframerate(sample_rate)
+        target.writeframes(frames)
+    return buffer.getvalue()
 
 
 def _parse_speaker_map(speakers) -> Dict[str, Dict[str, str]]:
@@ -121,6 +174,56 @@ class LocalVoiceprintProvider(VoiceprintProviderBase):
         name = self.speaker_map.get(speaker_id, {}).get("name") or UNKNOWN_SPEAKER
         logger.bind(tag=TAG).info(f"声纹识别成功: {name}（相似度 {score:.3f}）")
         return name
+
+    async def identify_segments(
+        self,
+        wav_bytes: bytes,
+        segments,
+        max_segments: int = 6,
+    ) -> Dict[int, Optional[str]]:
+        """逐句识别（可选）：每句单独提特征 + 比对底库。
+
+        策略：
+        - 只处理**最长的前 max_segments 段**（短句特征不稳定，且要控耗时）；
+        - 单段短于 MIN_AUDIO_MS 直接跳过（不写结果，上层沿用整段身份）；
+        - 任何异常只降级，绝不抛到对话主链路。
+        """
+        if not self.enabled or self._engine is None or self._db is None:
+            return {}
+        if not wav_bytes or not segments:
+            return {}
+
+        candidates = []
+        for segment in segments or []:
+            try:
+                index = int(segment.get("index"))
+                start_ms = int(segment.get("start_ms") or 0)
+                end_ms = int(segment.get("end_ms") or 0)
+            except (TypeError, ValueError, AttributeError):
+                continue
+            if end_ms <= start_ms:
+                continue
+            candidates.append((end_ms - start_ms, index, start_ms, end_ms))
+
+        if not candidates:
+            return {}
+        # 只按"时长"降序排（稳定排序），同一时长保持原始句序
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        limit = max(1, int(max_segments or 1))
+        results: Dict[int, Optional[str]] = {}
+
+        for _, index, start_ms, end_ms in candidates[:limit]:
+            chunk = slice_wav_segment(wav_bytes, start_ms, end_ms)
+            if not chunk:
+                continue
+            try:
+                name = await self.identify_speaker(chunk, str(index))
+            except Exception as exc:  # noqa: BLE001 - 单句失败只跳过
+                logger.bind(tag=TAG).debug(f"逐句声纹第 {index} 句失败: {exc}")
+                continue
+            if name:
+                results[index] = name
+        return results
 
     async def identify_speaker(
         self, audio_data: bytes, session_id: str

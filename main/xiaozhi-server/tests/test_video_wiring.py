@@ -192,6 +192,38 @@ def test_put_round_messages_orders_tts_before_user():
     assert plain.get_llm_dialogue() == [{"role": "user", "content": "只有文字"}]
 
 
+def test_put_round_messages_carries_speaker_only_on_user_segment(tmp_path):
+    """说话人只挂在用户说话段；小智输出段不标身份（它不代表谁在说话）。"""
+    import json
+
+    from core.utils.dialogue import Dialogue
+    from core.utils.video.round import put_round_messages
+    from core.utils.video.session import RoundArtifacts
+
+    user_video = tmp_path / "user.mp4"
+    tts_video = tmp_path / "tts.mp4"
+    user_video.write_bytes(b"fake")
+    tts_video.write_bytes(b"fake")
+
+    dialogue = Dialogue()
+    artifacts = RoundArtifacts(
+        round_index=1,
+        user_video=str(user_video),
+        tts_video=str(tts_video),
+    )
+    put_round_messages(dialogue, "我说的", artifacts, speaker="张三")
+    messages = dialogue.get_llm_dialogue()
+    assert len(messages) == 2
+    tts_blocks = [b for b in messages[0]["content"] if isinstance(b, dict)]
+    assert not any(
+        "张三" in json.dumps(b, ensure_ascii=False) for b in tts_blocks
+    ), "小智输出段不应带说话人"
+    user_texts = [
+        b["text"] for b in messages[1]["content"] if b.get("type") == "text"
+    ]
+    assert json.loads(user_texts[0]) == {"speaker": "张三", "content": "我说的"}
+
+
 def test_connection_has_video_hooks():
     """connection.py 必须提供视频轮次的两个挂点。
 

@@ -92,6 +92,16 @@ class SimpleHttpServer:
                             "/voiceprint/identify",
                             self.voiceprint_handler.handle_identify,
                         ),
+                        # 未注册说话人自动编号的运维接口：必须注册在
+                        # /voiceprint/{speaker_id} 之前，避免被通配路由吞掉。
+                        web.get(
+                            "/voiceprint/unknown",
+                            self.voiceprint_handler.handle_unknown_list,
+                        ),
+                        web.delete(
+                            "/voiceprint/unknown/{cluster_id}",
+                            self.voiceprint_handler.handle_unknown_delete,
+                        ),
                         web.delete(
                             "/voiceprint/{speaker_id}",
                             self.voiceprint_handler.handle_delete,

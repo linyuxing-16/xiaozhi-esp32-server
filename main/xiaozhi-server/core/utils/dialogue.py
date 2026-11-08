@@ -173,11 +173,23 @@ class Dialogue:
                 }
                 inject = voiceprint_cfg.get("inject_system_identity", True)
                 if inject in (True, "true", "True", 1, "1"):
+                    # 未注册说话人自动编号（unknown_mode=cluster）时，当前说话人
+                    # 会是个 "unk_xxxxxxxx" 的临时编号；带上前缀让提示词能标明
+                    # "这是没登记姓名的人"，避免模型把它当成人名。
+                    auto_prefix = ""
+                    if (
+                        str(voiceprint_cfg.get("unknown_mode") or "").strip().lower()
+                        == "cluster"
+                    ):
+                        auto_prefix = (
+                            voiceprint_cfg.get("unknown_id_prefix") or "unk_"
+                        )
                     speakers_info = build_speakers_info(
                         current_speaker,
                         voiceprint_cfg.get("speakers", []),
                         roster_mode=options["roster_mode"],
                         roster_max_speakers=options["roster_max_speakers"],
+                        auto_id_prefix=auto_prefix,
                     )
                     if speakers_info:
                         full_prompt += "\n" + speakers_info

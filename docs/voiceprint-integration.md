@@ -175,6 +175,11 @@ http://<xiaozhi-server的局域网IP>:8003/voiceprint/health?key=<server.auth_ke
 | `identify_timeout` | `3.0` | 单次识别超时（秒），超时按「未识别」处理，不拖慢对话 |
 | `auto_download` | `true` | 模型缺失时是否自动下载 |
 | `similarity_threshold` | `0.45` | 相似度阈值，见下方说明 |
+| `unknown_mode` | `off` | 未注册说话人自动编号：`off` 关闭 / `cluster` 开启，见第 3.1 节 |
+| `unknown_threshold` | `0.55` | 自动聚类阈值，必须高于 `similarity_threshold`（服务端会强制抬到 +0.05） |
+| `unknown_max_speakers` | `50` | 每个作用域最多保留多少自动编号，超出按最久未见淘汰；`0` 表示只识别不新建 |
+| `unknown_id_prefix` | `unk_` | 自动编号前缀，最终形如 `unk_a1b2c3d4` |
+| `agent_id` | 空 | 作用域键，智控台部署由 manager-api 下发；单模块留空即 `default` |
 
 ### 阈值怎么调（重要）
 
@@ -194,6 +199,62 @@ http://<xiaozhi-server的局域网IP>:8003/voiceprint/health?key=<server.auth_ke
 - **推荐 0.45 ~ 0.50**。
 
 智控台部署时，这个值也可以由参数 `server.voiceprint_similarity_threshold` 下发覆盖（数据库默认值是 0.4，**建议改成 0.45**）。
+
+### 3.1 未注册说话人自动编号（`unknown_mode: cluster`）
+
+**解决什么问题**：默认情况下，没匹配到已注册的人时一律返回「未知说话人」，于是
+大模型只能看到「有个陌生人说了句话」，既分不清是张三的同事还是同一个人第二次开口，
+也没法做「这个人上周也来过」这种跨轮次/跨会话的推理。
+
+**开启后**：给每个未注册的声音分配一个稳定编号（`unk_a1b2c3d4`），
+同一个人每次拿到同一个 id，不同的人拿到不同 id，**重启、重连都不变**。
+
+```yaml
+voiceprint:
+  unknown_mode: cluster      # off（默认）/ cluster
+  unknown_threshold: 0.55    # 必须高于 similarity_threshold
+  unknown_max_speakers: 50   # 超出按最久未见淘汰
+```
+
+**工作方式**（严格分三层，优先级从高到低）：
+
+1. **已注册的人优先**：先按 `similarity_threshold` 在已注册名单里比对，命中就返回**姓名**，
+   根本不会进入自动编号流程；
+2. **自动编号**：没命中时，按 `unknown_threshold` 在自动编号底库里找最像的，
+   命中就复用（并刷新统计），否则新建一个 id；
+3. **兜底**：`off` 模式或任何异常，仍返回「未知说话人」。
+
+**几个必须知道的点**：
+
+- **阈值 0.55 不是随便定的**。实测异人相似度最高能到 **0.59**，所以自动编号阈值
+  必须明显高于"认已注册的人"的 0.45，否则两个人会被并到同一个编号里。
+  代码里还会强制 `unknown_threshold >= similarity_threshold + 0.05`。
+- **自动编号不会污染智控台**。它存在独立的 `speaker_clusters` 表，
+  既不计入 `/voiceprint/health` 的 `total_voiceprints`，也永远不会进入
+  `/voiceprint/identify` 的候选集 —— 智控台不会把陌生人误判成「已注册」。
+- **按智能体隔离**。编号带 `scope`（智控台下发的 `agent_id`，单模块为 `default`），
+  张三不在 A 智能体里也仍然在 B 智能体里是同一个编号吗？不是 —— 各智能体各一套，
+  互不干扰。
+- **只在 `mode: local` 生效**。`remote` 模式的特征向量在外部服务里，本地没有底库可比，
+  配了也只会打一条告警。
+- **提示词会标注**。当前说话人是自动编号时，`<speakers_info>` 里会多一行
+  「该说话人尚未登记姓名…不要把它当作真实姓名」，避免大模型把 `unk_xxx` 当成人名。
+- **容量受限**。`unknown_max_speakers` 默认 50，超出按 `last_seen_at` 淘汰最久没出现的，
+  不会无限增长。填 `0` 表示只识别已有编号、不新建。
+
+**运维接口**（只服务于排查，智控台不调用）：
+
+```bash
+# 列出当前作用域下的自动编号
+curl "http://127.0.0.1:8003/voiceprint/unknown?key=<auth_key>"
+
+# 删掉某个编号（比如确实是同一个人被拆成了两个编号）
+curl -X DELETE -H "Authorization: Bearer <auth_key>" \
+     http://127.0.0.1:8003/voiceprint/unknown/unk_a1b2c3d4
+```
+
+**智控台部署额外一步**：参数 `server.voiceprint_unknown_mode` 改成 `cluster`
+（默认 `off`），阈值用 `server.voiceprint_unknown_threshold`（默认 0.55）。
 
 ---
 
@@ -225,6 +286,16 @@ xiaozhi-server 的 **8003 端口**提供了与 voiceprint-api 完全兼容的 4 
 - `register` / `identify` 都是 `multipart/form-data`，字段：`speaker_id`（或 `speaker_ids`，逗号分隔）+ `file`（**.wav，最大 5MB**）。
 - `identify` **无论是否过阈值都会返回 score**（智控台靠 `score > 0.5` 判断「这个声音是否已被注册过」）。
 - token 就是 `server.auth_key` 的值。
+
+另有 2 个**不在上面契约里**的运维接口（智控台不会调用，只用于排查自动编号）：
+
+| 方法 | 路径 | 鉴权 | 响应 |
+|---|---|---|---|
+| GET | `/voiceprint/unknown?key=<token>` | query `key` | `{"total":N,"scope":"...","unknown_mode":"cluster","clusters":[...]}` |
+| DELETE | `/voiceprint/unknown/{cluster_id}` | `Authorization: Bearer <token>` | `{"success":true,"msg":"已删除: <id>"}` |
+
+> 注意自动编号（`unk_xxxxxxxx`）**不会**出现在 `/voiceprint/identify` 的候选集里，
+> 因此 `total_voiceprints` 与智控台的声纹列表都只统计真正的注册人。
 
 手动测试：
 
@@ -275,6 +346,26 @@ pip install sherpa_onnx
 
 ### 把不同的人认成了同一个人
 阈值太低。确认 `similarity_threshold` 不低于 **0.45**（智控台还需检查参数 `server.voiceprint_similarity_threshold`）。
+
+### 开了 `unknown_mode: cluster` 但还是返回「未知说话人」
+1. 确认 `mode` 是 `local`：`remote` 模式不支持自动编号，日志里会有「仅支持 local 模式」的告警；
+2. 确认 `unknown_max_speakers` 不是 `0`（0 表示只识别已有编号、不新建）；
+3. 看日志里是否出现「未注册说话人编号失败」，那说明底库写入异常；
+4. 用 `GET /voiceprint/unknown?key=<auth_key>` 确认当前作用域里到底有没有编号。
+
+### 同一个人的自动编号被拆成了两个
+说明两次录音的相似度低于 `unknown_threshold`。可以：
+- 先调低 `unknown_threshold`（0.50 左右），但**不要低于 `similarity_threshold + 0.05`**，否则会把不同的人并到一个编号里，比拆开更糟；
+- 或确认是不是麦克风/环境差得太多（同一设备录两段最稳）。
+
+### 自动编号太多，库越来越大
+- 调小 `unknown_max_speakers`（默认 50，超出会自动按最久未见淘汰，不会无限增长）；
+- 或用 `DELETE /voiceprint/unknown/{cluster_id}` 手工清掉已知的噪音编号。
+
+### 大模型把 `unk_a1b2c3d4` 当成了人名
+正常版本不会。`<speakers_info>` 里会额外加一行「该说话人尚未登记姓名…不要把它当作真实姓名」。
+如果没看到这行，检查 `inject_system_identity` 是不是被关掉了（关掉后 user 消息里仍带编号，
+但不再有提示词说明）。
 
 ### 模型把张三说的话记成李四说的
 1. 先确认不是**多人抢话**：如果张三说完李四立刻接话，VAD 可能把两句切成同一段，整段只能标一个人。打开逐句识别：`voiceprint.per_sentence: true`；

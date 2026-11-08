@@ -241,8 +241,41 @@ public class SysParamsController {
         }
     }
 
+    // 未注册说话人自动编号模式，只允许 off / cluster
+    private static final String PARAM_VOICEPRINT_UNKNOWN_MODE = "server.voiceprint_unknown_mode";
+    // 未注册说话人自动聚类阈值
+    private static final String PARAM_VOICEPRINT_UNKNOWN_THRESHOLD =
+            "server.voiceprint_unknown_threshold";
+
     // 验证声纹接口地址是否正常
     private void validateVoicePrint(String paramCode, String url) {
+        // 自动编号模式：拼错会让功能静默失效，这里直接拒绝
+        if (PARAM_VOICEPRINT_UNKNOWN_MODE.equals(paramCode)) {
+            String mode = StringUtils.trimToEmpty(url).toLowerCase();
+            if (StringUtils.isBlank(mode) || "null".equals(mode)) {
+                return;
+            }
+            if (!"off".equals(mode) && !"cluster".equals(mode)) {
+                throw new RenException(ErrorCode.VOICEPRINT_UNKNOWN_MODE_INVALID);
+            }
+            return;
+        }
+        // 自动编号阈值：必须是 0~1 的数字
+        if (PARAM_VOICEPRINT_UNKNOWN_THRESHOLD.equals(paramCode)) {
+            String value = StringUtils.trimToEmpty(url);
+            if (StringUtils.isBlank(value) || "null".equals(value)) {
+                return;
+            }
+            try {
+                double threshold = Double.parseDouble(value);
+                if (threshold < 0.0 || threshold > 1.0) {
+                    throw new RenException(ErrorCode.VOICEPRINT_UNKNOWN_THRESHOLD_INVALID);
+                }
+            } catch (NumberFormatException e) {
+                throw new RenException(ErrorCode.VOICEPRINT_UNKNOWN_THRESHOLD_INVALID);
+            }
+            return;
+        }
         if (!paramCode.equals(Constant.SERVER_VOICE_PRINT)) {
             return;
         }

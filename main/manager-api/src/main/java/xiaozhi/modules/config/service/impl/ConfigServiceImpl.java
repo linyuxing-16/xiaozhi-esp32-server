@@ -344,26 +344,43 @@ public class ConfigServiceImpl implements ConfigService {
                 return;
             }
 
+            // 未注册说话人自动编号模式（off / cluster），默认 off
+            String unknownMode = sysParamsService.getValue("server.voiceprint_unknown_mode", true);
+            if (!"cluster".equalsIgnoreCase(StringUtils.trimToEmpty(unknownMode))) {
+                unknownMode = "off";
+            }
+
             // 获取智能体关联的声纹信息（不需要用户权限验证）
             List<AgentVoicePrintVO> voiceprints = getVoiceprintsByAgentId(agentId);
-            if (voiceprints == null || voiceprints.isEmpty()) {
+
+            // 没有任何已注册声纹时：
+            // - off 模式维持历史行为，不启用声纹功能（不返回该配置段）；
+            // - cluster 模式仍要下发配置，否则「一个都没注册」时服务端根本不会
+            //   初始化声纹，也就无法给陌生人分配自动编号。
+            boolean noVoiceprints = voiceprints == null || voiceprints.isEmpty();
+            if (noVoiceprints && !"cluster".equals(unknownMode)) {
                 return;
             }
 
             // 构建speakers列表
             List<String> speakers = new ArrayList<>();
-            for (AgentVoicePrintVO voiceprint : voiceprints) {
-                String speakerStr = String.format("%s,%s,%s",
-                        voiceprint.getId(),
-                        voiceprint.getSourceName(),
-                        voiceprint.getIntroduce() != null ? voiceprint.getIntroduce() : "");
-                speakers.add(speakerStr);
+            if (!noVoiceprints) {
+                for (AgentVoicePrintVO voiceprint : voiceprints) {
+                    String speakerStr = String.format("%s,%s,%s",
+                            voiceprint.getId(),
+                            voiceprint.getSourceName(),
+                            voiceprint.getIntroduce() != null ? voiceprint.getIntroduce() : "");
+                    speakers.add(speakerStr);
+                }
             }
 
             // 构建声纹配置
             Map<String, Object> voiceprintConfig = new HashMap<>();
             voiceprintConfig.put("url", voiceprintUrl);
             voiceprintConfig.put("speakers", speakers);
+            // 作用域键：服务端据此把自动编号按智能体隔离
+            voiceprintConfig.put("agent_id", agentId);
+            voiceprintConfig.put("unknown_mode", unknownMode);
 
             // 获取声纹识别相似度阈值，默认0.4
             String thresholdStr = sysParamsService.getValue("server.voiceprint_similarity_threshold", true);
@@ -377,6 +394,22 @@ public class ConfigServiceImpl implements ConfigService {
                 }
             } else {
                 voiceprintConfig.put("similarity_threshold", 0.4);
+            }
+
+            // 未注册说话人自动聚类阈值，默认 0.55（必须高于 similarity_threshold，
+            // 服务端还会再做一次钳制，这里只负责下发）
+            String unknownThresholdStr =
+                    sysParamsService.getValue("server.voiceprint_unknown_threshold", true);
+            if (StringUtils.isNotBlank(unknownThresholdStr)
+                    && !"null".equals(unknownThresholdStr)) {
+                try {
+                    voiceprintConfig.put("unknown_threshold",
+                            Double.parseDouble(unknownThresholdStr));
+                } catch (NumberFormatException e) {
+                    voiceprintConfig.put("unknown_threshold", 0.55);
+                }
+            } else {
+                voiceprintConfig.put("unknown_threshold", 0.55);
             }
 
             result.put("voiceprint", voiceprintConfig);

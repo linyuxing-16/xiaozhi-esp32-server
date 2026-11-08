@@ -7,6 +7,16 @@
     命中某个已注册说话人 -> 返回该说话人的「名称」（不是 speaker_id）
     相似度低于阈值       -> 返回 "未知说话人"
     未启用 / 异常 / 音频不可用 -> 返回 None
+
+未注册说话人自动编号（voiceprint.unknown_mode = "cluster"）：
+    未命中已注册说话人时，先在**自动编号底库**里找最像的一个，命中则复用它的
+    id，否则新建一个 id（形如 "unk_a1b2c3d4"）并直接把这个 id 当作返回值。
+    这样"同一个人每次拿到同一个 id、不同人拿到不同 id"，且因为返回值仍是
+    字符串，asr_result / 视频 voiceprint_history / 大模型消息全都零改动。
+
+    与已注册说话人严格分层：
+    - 已注册命中永远优先（返回姓名），不会被自动编号抢走；
+    - 自动编号绝不进入 /voiceprint 接口的候选集，智控台不会把陌生人当已注册。
 """
 from __future__ import annotations
 
@@ -20,6 +30,20 @@ TAG = __name__
 logger = setup_logging()
 
 UNKNOWN_SPEAKER = "未知说话人"
+
+# 未注册说话人编号模式
+UNKNOWN_MODE_OFF = "off"
+UNKNOWN_MODE_CLUSTER = "cluster"
+UNKNOWN_MODES = (UNKNOWN_MODE_OFF, UNKNOWN_MODE_CLUSTER)
+
+# 默认值：阈值必须明显高于同人下限（本机 CAM++ 实测同人 0.58~0.96、
+# 异人最高可到 0.59），0.45 会把两个人并成一个，所以自动编号默认 0.55。
+DEFAULT_UNKNOWN_THRESHOLD = 0.55
+DEFAULT_UNKNOWN_MAX_SPEAKERS = 50
+DEFAULT_UNKNOWN_PREFIX = "unk_"
+DEFAULT_CLUSTER_SCOPE = "default"
+# 自动编号阈值必须比"认人"阈值更严，至少留这么多余量
+MIN_UNKNOWN_THRESHOLD_GAP = 0.05
 
 
 class VoiceprintProviderBase:
@@ -125,6 +149,49 @@ class LocalVoiceprintProvider(VoiceprintProviderBase):
         except (TypeError, ValueError):
             self.identify_timeout = 3.0
 
+        # ---------------- 未注册说话人自动编号 ----------------
+        mode = str(config.get("unknown_mode") or "").strip().lower()
+        if mode not in UNKNOWN_MODES:
+            if mode:
+                logger.bind(tag=TAG).warning(
+                    f"voiceprint.unknown_mode 取值非法: {mode}，已按 off 处理"
+                )
+            mode = UNKNOWN_MODE_OFF
+        self.unknown_mode = mode
+
+        try:
+            self.unknown_threshold = float(
+                config.get("unknown_threshold", DEFAULT_UNKNOWN_THRESHOLD)
+            )
+        except (TypeError, ValueError):
+            self.unknown_threshold = DEFAULT_UNKNOWN_THRESHOLD
+        # 自动编号阈值必须比"认已注册的人"更严，否则同一个人会同时属于
+        # 已注册名单和一个自动编号，身份链路会打架。
+        floor = self.similarity_threshold + MIN_UNKNOWN_THRESHOLD_GAP
+        if self.unknown_threshold < floor:
+            logger.bind(tag=TAG).warning(
+                f"voiceprint.unknown_threshold={self.unknown_threshold} 未高于 "
+                f"similarity_threshold={self.similarity_threshold}，"
+                f"已抬到 {floor:.2f}"
+            )
+            self.unknown_threshold = floor
+        self.unknown_threshold = min(1.0, max(0.0, self.unknown_threshold))
+
+        try:
+            self.unknown_max_speakers = max(
+                0, int(config.get("unknown_max_speakers", DEFAULT_UNKNOWN_MAX_SPEAKERS))
+            )
+        except (TypeError, ValueError):
+            self.unknown_max_speakers = DEFAULT_UNKNOWN_MAX_SPEAKERS
+        self.unknown_id_prefix = (
+            str(config.get("unknown_id_prefix") or DEFAULT_UNKNOWN_PREFIX).strip()
+            or DEFAULT_UNKNOWN_PREFIX
+        )
+        # 作用域：智控台部署由 manager-api 下发 agent_id；单模块部署落 default。
+        self.cluster_scope = (
+            str(config.get("agent_id") or "").strip() or DEFAULT_CLUSTER_SCOPE
+        )
+
         self._engine = None
         self._db = None
         self.enabled = False
@@ -144,19 +211,83 @@ class LocalVoiceprintProvider(VoiceprintProviderBase):
             return
 
         self.enabled = True
+        extra = ""
+        if self.unknown_mode == UNKNOWN_MODE_CLUSTER:
+            extra = (
+                f", 未注册编号=开(阈值={self.unknown_threshold}, "
+                f"上限={self.unknown_max_speakers}, 作用域={self.cluster_scope})"
+            )
         logger.bind(tag=TAG).info(
             f"声纹识别已启用（local/CAM++）: 特征维度={self._engine.dim}, "
             f"说话人={len(self.speaker_map)}个, 相似度阈值={self.similarity_threshold}, "
-            f"底库={self._db.count()}条"
+            f"底库={self._db.count()}条{extra}"
         )
+
+    def _resolve_unknown(self, embedding) -> str:
+        """未命中已注册说话人后，按配置决定返回什么。
+
+        - off     : 保持历史行为，返回「未知说话人」；
+        - cluster : 在自动编号底库里找最像的，命中复用，否则新建一个并返回 id。
+
+        任何异常只降级为「未知说话人」而不是 None —— 返回 None 会被上层当成
+        「声纹未启用」，直接丢掉本轮身份信息，比给个兜底名字更糟。
+        """
+        import numpy as np
+
+        if self.unknown_mode != UNKNOWN_MODE_CLUSTER:
+            return UNKNOWN_SPEAKER
+
+        vector = np.asarray(embedding, dtype=np.float32)
+        scope = self.cluster_scope
+        try:
+            cluster_id, score = self._db.match_cluster(
+                vector, scope=scope, threshold=self.unknown_threshold
+            )
+            if cluster_id is not None:
+                # 命中：更新统计并按 EMA 微调质心（首次样本可能是坏样本）
+                self._db.touch_cluster(scope, cluster_id, vector)
+                logger.bind(tag=TAG).info(
+                    f"声纹未注册，复用自动编号 {cluster_id}（相似度 {score:.3f} ≥ "
+                    f"阈值 {self.unknown_threshold}）"
+                )
+                return cluster_id
+
+            # 未命中：容量满了先淘汰最久没出现的，保证不会无限增长
+            if self.unknown_max_speakers > 0:
+                removed = self._db.evict_lru(scope, keep=self.unknown_max_speakers - 1)
+                if removed:
+                    logger.bind(tag=TAG).info(
+                        f"自动编号已达上限 {self.unknown_max_speakers}，淘汰 {removed} 个最久未见的"
+                    )
+            elif self.unknown_max_speakers == 0:
+                # 上限为 0 明确表示关闭自动编号
+                return UNKNOWN_SPEAKER
+
+            new_id = self._db.enroll_cluster(
+                vector, scope=scope, prefix=self.unknown_id_prefix
+            )
+            if not new_id:
+                return UNKNOWN_SPEAKER
+            logger.bind(tag=TAG).info(
+                f"声纹未注册，新建自动编号 {new_id}（最高相似度 {score:.3f} < "
+                f"阈值 {self.unknown_threshold}）"
+            )
+            return new_id
+        except Exception as exc:  # noqa: BLE001 - 编号失败不能影响对话
+            logger.bind(tag=TAG).warning(f"未注册说话人编号失败，按未识别处理: {exc}")
+            return UNKNOWN_SPEAKER
 
     def _identify_sync(self, wav_bytes: bytes) -> Optional[str]:
         import numpy as np
 
         candidate_ids = list(self.speaker_map.keys())
         if not candidate_ids:
-            # 没有候选说话人，直接跳过（不算错误）
-            return None
+            # 没有已注册说话人：off 模式直接跳过（不算错误）；
+            # cluster 模式仍要给陌生人编号，否则"一个都没注册"时永远没有身份。
+            if self.unknown_mode != UNKNOWN_MODE_CLUSTER:
+                return None
+            embedding = self._engine.embed_wav_bytes(wav_bytes)
+            return self._resolve_unknown(embedding)
 
         embedding = self._engine.embed_wav_bytes(wav_bytes)
         speaker_id, score = self._db.match(
@@ -169,7 +300,7 @@ class LocalVoiceprintProvider(VoiceprintProviderBase):
                 f"声纹未匹配到已注册说话人（最高分 {score:.3f} < 阈值 "
                 f"{self.similarity_threshold}）"
             )
-            return UNKNOWN_SPEAKER
+            return self._resolve_unknown(embedding)
 
         name = self.speaker_map.get(speaker_id, {}).get("name") or UNKNOWN_SPEAKER
         logger.bind(tag=TAG).info(f"声纹识别成功: {name}（相似度 {score:.3f}）")
@@ -281,6 +412,13 @@ def create_voiceprint_provider(config: Optional[dict]) -> Optional[VoiceprintPro
         if not config.get("url"):
             logger.bind(tag=TAG).warning("声纹识别为 remote 模式但未配置 url，已禁用")
             return None
+        if str(config.get("unknown_mode") or "").strip().lower() == UNKNOWN_MODE_CLUSTER:
+            # remote 模式的特征向量在外部服务里，本地没有底库可比，做不到聚类。
+            # 明确告警而不是静默忽略，避免用户以为开了。
+            logger.bind(tag=TAG).warning(
+                "voiceprint.unknown_mode=cluster 仅支持 local 模式（内置 sherpa-onnx），"
+                "remote 模式不支持未注册说话人自动编号，已忽略该配置"
+            )
         from core.utils.voiceprint_provider import VoiceprintProvider
 
         provider = VoiceprintProvider(config)

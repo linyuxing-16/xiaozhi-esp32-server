@@ -52,6 +52,8 @@ class _FakeEngine:
 class _FakeDB:
     def __init__(self):
         self._data: dict[str, np.ndarray] = {}
+        # 自动编号：scope -> {cluster_id: 元信息}
+        self._clusters: dict[str, dict[str, dict]] = {}
 
     def count(self) -> int:
         return len(self._data)
@@ -79,6 +81,19 @@ class _FakeDB:
         if best < threshold:
             return None, best
         return best_id, best
+
+    # ------------------------------------------------ 自动编号（运维接口用）
+    def list_clusters(self, scope=None):
+        items = []
+        for scope_key, mapping in self._clusters.items():
+            if scope is not None and scope_key != scope:
+                continue
+            for cluster_id, meta in mapping.items():
+                items.append({"scope": scope_key, "cluster_id": cluster_id, **meta})
+        return items
+
+    def delete_cluster(self, scope, cluster_id):
+        return self._clusters.get(scope, {}).pop(cluster_id, None) is not None
 
 
 def _make_wav(seconds: float = 2.0, seed: int = 0, sample_rate: int = 16000) -> bytes:
@@ -125,6 +140,11 @@ async def client(fake_db, monkeypatch):
     app.router.add_get("/voiceprint/health", handler.handle_health)
     app.router.add_post("/voiceprint/register", handler.handle_register)
     app.router.add_post("/voiceprint/identify", handler.handle_identify)
+    # 顺序与 core/http_server.py 保持一致：unknown 必须在 {speaker_id} 之前
+    app.router.add_get("/voiceprint/unknown", handler.handle_unknown_list)
+    app.router.add_delete(
+        "/voiceprint/unknown/{cluster_id}", handler.handle_unknown_delete
+    )
     app.router.add_delete("/voiceprint/{speaker_id}", handler.handle_delete)
 
     test_client = TestClient(TestServer(app))
@@ -251,3 +271,75 @@ async def test_not_ready_returns_503(monkeypatch):
         assert resp.status == 503
     finally:
         await test_client.close()
+
+
+# ------------------------------------------------ 未注册说话人自动编号运维接口
+async def test_unknown_list_requires_key(client):
+    resp = await client.get("/voiceprint/unknown?key=wrong")
+    assert resp.status == 401
+
+
+async def test_unknown_list_returns_clusters(client, fake_db):
+    fake_db._clusters["default"] = {
+        "unk_00000001": {
+            "seen_count": 3,
+            "last_seen_at": 1700000000.0,
+            "created_at": 1699999000.0,
+        }
+    }
+    resp = await client.get(f"/voiceprint/unknown?key={TOKEN}")
+    assert resp.status == 200
+    payload = await resp.json()
+    assert payload["total"] == 1
+    assert payload["scope"] == "default"
+    assert payload["clusters"][0]["cluster_id"] == "unk_00000001"
+    assert payload["clusters"][0]["seen_count"] == 3
+
+
+async def test_unknown_list_does_not_leak_registered_speakers(client, fake_db):
+    """自动编号接口只能看到 speaker_clusters，不能把已注册声纹列出来。"""
+    await client.post(
+        "/voiceprint/register", data=_form("spk_a", _make_wav()), headers=AUTH
+    )
+    resp = await client.get(f"/voiceprint/unknown?key={TOKEN}")
+    payload = await resp.json()
+    assert payload["total"] == 0
+
+
+async def test_unknown_delete_ok_and_missing(client, fake_db):
+    fake_db._clusters["default"] = {
+        "unk_00000002": {
+            "seen_count": 1,
+            "last_seen_at": 1700000000.0,
+            "created_at": 1700000000.0,
+        }
+    }
+    ok = await client.delete("/voiceprint/unknown/unk_00000002", headers=AUTH)
+    assert ok.status == 200
+    assert "true" in (await ok.text())
+
+    missing = await client.delete("/voiceprint/unknown/unk_00000002", headers=AUTH)
+    assert missing.status == 404
+
+
+async def test_unknown_delete_requires_auth(client):
+    resp = await client.delete("/voiceprint/unknown/unk_x")
+    assert resp.status == 401
+
+
+async def test_identify_candidates_exclude_clusters(client, fake_db):
+    """自动编号绝不进 /voiceprint/identify 的候选集，否则智控台会把陌生人当已注册。"""
+    fake_db._clusters["default"] = {
+        "unk_00000003": {
+            "seen_count": 1,
+            "last_seen_at": 1700000000.0,
+            "created_at": 1700000000.0,
+        }
+    }
+    form = FormData()
+    form.add_field("speaker_ids", "unk_00000003")
+    form.add_field("file", _make_wav(), filename="probe.wav", content_type="audio/wav")
+    resp = await client.post("/voiceprint/identify", data=form, headers=AUTH)
+    payload = await resp.json()
+    assert payload["speaker_id"] == "", "自动编号不应参与已注册候选比对"
+    assert payload["score"] == 0.0

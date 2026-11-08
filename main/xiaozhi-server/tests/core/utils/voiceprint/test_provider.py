@@ -47,6 +47,11 @@ class _FakeDB:
         self._speaker_id = speaker_id
         self._score = score
         self.upserts = []
+        # 自动编号：scope -> {cluster_id: vector}
+        self.clusters: dict[str, dict[str, np.ndarray]] = {}
+        self.enrolled = []
+        self.touched = []
+        self.evicted = []
 
     def count(self) -> int:
         return 1
@@ -63,6 +68,47 @@ class _FakeDB:
     def delete(self, speaker_id):
         return True
 
+    # ------------------------------------------------ 自动编号（fake 版）
+    def match_cluster(self, embedding, scope="default", threshold=0.55):
+        best_id, best = None, -1.0
+        for cluster_id, vector in self.clusters.get(scope, {}).items():
+            score = float(np.dot(embedding, vector))
+            if score > best:
+                best, best_id = score, cluster_id
+        if best_id is None:
+            return None, 0.0
+        if best < threshold:
+            return None, best
+        return best_id, best
+
+    def enroll_cluster(self, embedding, scope="default", prefix="unk_"):
+        cluster_id = f"{prefix}{len(self.enrolled):08x}"
+        self.clusters.setdefault(scope, {})[cluster_id] = np.asarray(
+            embedding, dtype=np.float32
+        )
+        self.enrolled.append(cluster_id)
+        return cluster_id
+
+    def touch_cluster(self, scope, cluster_id, embedding=None, alpha=0.2):
+        if cluster_id not in self.clusters.get(scope, {}):
+            return False
+        self.touched.append(cluster_id)
+        return True
+
+    def evict_lru(self, scope, keep):
+        existing = list(self.clusters.get(scope, {}).keys())
+        keep = max(0, int(keep))
+        doomed = existing[keep:]
+        for cluster_id in doomed:
+            self.clusters[scope].pop(cluster_id, None)
+        self.evicted.append((scope, keep))
+        return len(doomed)
+
+    def count_clusters(self, scope=None):
+        if scope is None:
+            return sum(len(v) for v in self.clusters.values())
+        return len(self.clusters.get(scope, {}))
+
 
 def _unit(seed: int, dim: int = 192) -> np.ndarray:
     rng = np.random.default_rng(seed)
@@ -77,6 +123,12 @@ def _make_provider(engine, db, speakers=None, **kwargs) -> LocalVoiceprintProvid
     provider.speaker_map = {"spk_a": {"name": "张三", "description": "程序员"}}
     provider.similarity_threshold = kwargs.get("threshold", 0.45)
     provider.identify_timeout = kwargs.get("timeout", 3.0)
+    # 未注册说话人自动编号：默认关闭，保持与历史用例一致
+    provider.unknown_mode = kwargs.get("unknown_mode", "off")
+    provider.unknown_threshold = kwargs.get("unknown_threshold", 0.55)
+    provider.unknown_max_speakers = kwargs.get("unknown_max_speakers", 50)
+    provider.unknown_id_prefix = kwargs.get("unknown_id_prefix", "unk_")
+    provider.cluster_scope = kwargs.get("cluster_scope", "default")
     provider._engine = engine
     provider._db = db
     provider.enabled = True
@@ -293,3 +345,175 @@ def test_base_provider_identify_segments_returns_empty():
 
     provider = _P()
     assert asyncio.run(provider.identify_segments(b"", [])) == {}
+
+
+# ------------------------------------------------ 未注册说话人自动编号
+def test_unknown_mode_off_keeps_legacy_behaviour():
+    """默认关闭时行为必须与历史完全一致：认不出就返回「未知说话人」。"""
+    provider = _make_provider(_FakeEngine(), _FakeDB("spk_a", 0.2))
+    result = asyncio.run(provider.identify_speaker(b"x" * 2000, "s1"))
+    assert result == UNKNOWN_SPEAKER
+    assert provider._db.enrolled == [], "off 模式不应写任何自动编号"
+
+
+def test_unknown_mode_cluster_assigns_stable_id():
+    """同一段音频两次识别必须拿到同一个自动编号。"""
+    engine = _FakeEngine(_unit(5))
+    db = _FakeDB("spk_a", 0.2)
+    provider = _make_provider(engine, db, unknown_mode="cluster")
+    first = asyncio.run(provider.identify_speaker(b"x" * 2000, "s1"))
+    second = asyncio.run(provider.identify_speaker(b"x" * 2000, "s2"))
+    assert first.startswith("unk_")
+    assert first == second
+    assert len(db.enrolled) == 1, "第二次应复用而不是新建"
+    assert db.touched == [first]
+
+
+def test_unknown_mode_cluster_different_audio_gets_different_id():
+    """不同声音（向量差异大）必须拿到不同编号。"""
+
+    class _VaryingEngine(_FakeEngine):
+        def __init__(self):
+            super().__init__()
+            self.vectors = [_unit(101), _unit(202)]
+            self.calls = 0
+
+        def embed_wav_bytes(self, wav_bytes):
+            vector = self.vectors[min(self.calls, len(self.vectors) - 1)]
+            self.calls += 1
+            return vector
+
+    db = _FakeDB("spk_a", 0.1)
+    provider = _make_provider(_VaryingEngine(), db, unknown_mode="cluster")
+    first = asyncio.run(provider.identify_speaker(b"x" * 2000, "s1"))
+    second = asyncio.run(provider.identify_speaker(b"x" * 2000, "s2"))
+    assert first != second
+    assert len(db.enrolled) == 2
+
+
+def test_registered_speaker_wins_over_cluster():
+    """已注册命中优先，绝不能被自动编号抢走。"""
+    db = _FakeDB("spk_a", 0.9)
+    provider = _make_provider(_FakeEngine(_unit(7)), db, unknown_mode="cluster")
+    result = asyncio.run(provider.identify_speaker(b"x" * 2000, "s1"))
+    assert result == "张三"
+    assert db.enrolled == []
+
+
+def test_cluster_works_without_any_registered_speaker():
+    """一个已注册的人都没有时，cluster 模式仍要给陌生人编号。"""
+    db = _FakeDB(None, 0.0)
+    provider = _make_provider(_FakeEngine(_unit(9)), db, unknown_mode="cluster")
+    provider.speaker_map = {}
+    result = asyncio.run(provider.identify_speaker(b"x" * 2000, "s1"))
+    assert result.startswith("unk_")
+
+
+def test_cluster_disabled_without_candidates_in_off_mode():
+    """off 模式且没有任何候选时，仍返回 None（保持历史语义）。"""
+    db = _FakeDB(None, 0.0)
+    provider = _make_provider(_FakeEngine(_unit(9)), db, unknown_mode="off")
+    provider.speaker_map = {}
+    assert asyncio.run(provider.identify_speaker(b"x" * 2000, "s1")) is None
+
+
+def test_cluster_max_speakers_evicts_before_enroll():
+    """容量上限为 1 时，第二个陌生人应先淘汰旧编号再入库。"""
+    db = _FakeDB("spk_a", 0.1)
+    db.enroll_cluster(_unit(1000), scope="default")  # 先占一个名额
+    provider = _make_provider(
+        _FakeEngine(_unit(2000)), db, unknown_mode="cluster", unknown_max_speakers=1
+    )
+    result = asyncio.run(provider.identify_speaker(b"x" * 2000, "s1"))
+    assert db.evicted == [("default", 0)]
+    assert result in db.clusters["default"]
+    assert db.count_clusters("default") == 1
+
+
+def test_cluster_max_speakers_zero_disables_enrollment():
+    """上限为 0 表示明确关闭自动编号，避免配置成 0 却仍在写库。"""
+    db = _FakeDB("spk_a", 0.1)
+    provider = _make_provider(
+        _FakeEngine(_unit(3000)), db, unknown_mode="cluster", unknown_max_speakers=0
+    )
+    assert asyncio.run(provider.identify_speaker(b"x" * 2000, "s1")) == UNKNOWN_SPEAKER
+    assert db.enrolled == []
+
+
+def test_cluster_db_failure_degrades_to_unknown():
+    """底库写失败时要降级成「未知说话人」，绝不能返回 None。"""
+
+    class _BrokenDB(_FakeDB):
+        def match_cluster(self, embedding, scope="default", threshold=0.55):
+            raise RuntimeError("db corrupted")
+
+    provider = _make_provider(_FakeEngine(_unit(11)), _BrokenDB("spk_a", 0.1), unknown_mode="cluster")
+    assert asyncio.run(provider.identify_speaker(b"x" * 2000, "s1")) == UNKNOWN_SPEAKER
+
+
+def test_cluster_scope_defaults_and_overrides():
+    """scope 来自配置 agent_id，缺失时落 default。"""
+    provider = _make_provider(_FakeEngine(), _FakeDB(), cluster_scope="agent_42")
+    assert provider.cluster_scope == "agent_42"
+
+
+def _build_real_provider(monkeypatch, config: dict) -> LocalVoiceprintProvider:
+    """走真实构造器，但把引擎/底库换成 fake（不加载模型）。"""
+    import core.utils.voiceprint.embedding as vp_embedding
+    import core.utils.voiceprint.store as vp_store
+
+    monkeypatch.setattr(vp_embedding, "get_embedding_engine", lambda cfg=None: _FakeEngine())
+    monkeypatch.setattr(vp_store, "get_speaker_database", lambda path=None: _FakeDB())
+    return LocalVoiceprintProvider(config)
+
+
+def test_unknown_threshold_is_raised_above_similarity_threshold(monkeypatch):
+    """构造器必须把 unknown_threshold 抬到 similarity_threshold + 0.05。"""
+    provider = _build_real_provider(
+        monkeypatch,
+        {
+            "similarity_threshold": 0.6,
+            "unknown_mode": "cluster",
+            "unknown_threshold": 0.4,
+            "speakers": ["spk_a,张三,程序员"],
+            "agent_id": "agent_x",
+        },
+    )
+    assert provider.unknown_threshold == pytest.approx(0.65)
+    assert provider.cluster_scope == "agent_x"
+
+
+def test_unknown_mode_invalid_value_falls_back_to_off(monkeypatch):
+    provider = _build_real_provider(monkeypatch, {"unknown_mode": "bogus"})
+    assert provider.unknown_mode == "off"
+
+
+def test_cluster_scope_defaults_to_default_when_agent_id_missing(monkeypatch):
+    provider = _build_real_provider(monkeypatch, {"unknown_mode": "cluster"})
+    assert provider.cluster_scope == "default"
+
+
+def test_remote_mode_with_cluster_logs_and_ignores(monkeypatch):
+    """remote 模式做不到聚类，必须忽略而不是静默假装生效。"""
+    import core.utils.voiceprint.provider as provider_module
+
+    class _FakeRemote:
+        enabled = True
+
+        def __init__(self, config):
+            self.config = config
+
+    import core.utils.voiceprint_provider as legacy
+
+    monkeypatch.setattr(provider_module, "RemoteVoiceprintProvider", _FakeRemote, raising=False)
+    monkeypatch.setattr(legacy, "VoiceprintProvider", _FakeRemote)
+
+    provider = create_voiceprint_provider(
+        {
+            "mode": "remote",
+            "url": "http://127.0.0.1:8005/voiceprint/health?key=k",
+            "unknown_mode": "cluster",
+        }
+    )
+    assert provider is not None
+    assert isinstance(provider, _FakeRemote), "remote 仍按原逻辑创建"

@@ -10,6 +10,10 @@
     POST   /voiceprint/register             -> {"success":true,...}
     POST   /voiceprint/identify             -> {"speaker_id":"...","score":0.77}
     DELETE /voiceprint/{speaker_id}         -> {"success":true,...}
+
+额外的运维接口（不属于上面的对外契约，智控台不会调用）：
+    GET    /voiceprint/unknown?key=<token>      -> 列出未注册说话人的自动编号
+    DELETE /voiceprint/unknown/{cluster_id}     -> 删除一个自动编号
 """
 from __future__ import annotations
 
@@ -27,6 +31,8 @@ TAG = __name__
 
 MAX_FILE_SIZE = 5 * 1024 * 1024  # 5MB，与原 voiceprint-api 的体积约束一致
 DEFAULT_THRESHOLD = 0.45
+# 与 core/utils/voiceprint/store.py 保持一致：单模块部署拿不到智能体 id
+DEFAULT_CLUSTER_SCOPE = "default"
 
 
 class VoiceprintHandler(BaseHandler):
@@ -256,3 +262,68 @@ class VoiceprintHandler(BaseHandler):
             return self._json({"detail": f"未找到说话人: {speaker_id}"}, status=404)
         self.logger.bind(tag=TAG).info(f"声纹已删除: {speaker_id}")
         return self._json({"success": True, "msg": f"已删除: {speaker_id}"})
+
+    # ------------------------------------------------ 未注册说话人自动编号
+    #
+    # 这两个接口只服务于排查/清理，不参与 /voiceprint 的注册识别契约：
+    # - 自动编号是 voiceprint.unknown_mode=cluster 时本地生成的临时身份；
+    # - 智控台不需要知道它们，所以不放进 register/identify 的字段里。
+    def _cluster_scope(self) -> str:
+        return str(
+            (self._vp_config or {}).get("agent_id") or ""
+        ).strip() or DEFAULT_CLUSTER_SCOPE
+
+    async def handle_unknown_list(self, request):
+        """列出当前作用域下的自动编号（供运维确认「这个 id 是谁」）。"""
+        if not self._check_query_key(request):
+            return self._json({"detail": "密钥验证失败"}, status=401)
+        if not await asyncio.to_thread(self._ensure_ready):
+            return self._json({"detail": "声纹引擎未就绪"}, status=503)
+
+        scope = self._cluster_scope()
+        try:
+            clusters = await asyncio.to_thread(self._db.list_clusters, scope)
+        except Exception as exc:  # noqa: BLE001
+            self.logger.bind(tag=TAG).error(f"获取自动编号列表失败: {exc}")
+            return self._json({"detail": f"获取自动编号列表失败: {exc}"}, status=500)
+
+        return self._json(
+            {
+                "total": len(clusters),
+                "scope": scope,
+                "unknown_mode": str(
+                    (self._vp_config or {}).get("unknown_mode") or "off"
+                ).lower(),
+                "clusters": [
+                    {
+                        "cluster_id": item["cluster_id"],
+                        "seen_count": item["seen_count"],
+                        "last_seen_at": item["last_seen_at"],
+                        "created_at": item["created_at"],
+                    }
+                    for item in clusters
+                ],
+            }
+        )
+
+    async def handle_unknown_delete(self, request):
+        """删除一个自动编号（不传 scope 时用当前配置的作用域）。"""
+        if not self._check_bearer(request):
+            return self._json({"detail": "认证失败"}, status=401)
+        if not await asyncio.to_thread(self._ensure_ready):
+            return self._json({"detail": "声纹引擎未就绪"}, status=503)
+
+        cluster_id = request.match_info.get("cluster_id", "")
+        scope = self._cluster_scope()
+        try:
+            ok = await asyncio.to_thread(self._db.delete_cluster, scope, cluster_id)
+        except Exception as exc:  # noqa: BLE001
+            self.logger.bind(tag=TAG).error(f"删除自动编号失败 {cluster_id}: {exc}")
+            return self._json({"detail": f"删除自动编号失败: {exc}"}, status=500)
+
+        if not ok:
+            return self._json(
+                {"detail": f"未找到自动编号: {cluster_id}"}, status=404
+            )
+        self.logger.bind(tag=TAG).info(f"自动编号已删除: {scope}/{cluster_id}")
+        return self._json({"success": True, "msg": f"已删除: {cluster_id}"})

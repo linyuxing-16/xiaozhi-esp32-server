@@ -136,6 +136,28 @@ def test_build_speakers_info_unknown_speaker_has_no_roster():
     assert "程序员" not in info
 
 
+# --------------------------------------------------- 未注册说话人自动编号标注
+def test_build_speakers_info_marks_auto_id():
+    """自动编号要标明"未登记姓名"，避免大模型把它当成人名。"""
+    info = build_speakers_info("unk_a1b2c3d4", SPEAKERS, auto_id_prefix="unk_")
+    assert "当前说话人：unk_a1b2c3d4" in info
+    assert "尚未登记姓名" in info
+    assert "不要把它当作真实姓名" in info
+
+
+def test_build_speakers_info_auto_id_prefix_empty_keeps_legacy():
+    """不传前缀（默认）时行为必须与历史完全一致，不能凭空多出一行。"""
+    info = build_speakers_info("unk_a1b2c3d4", SPEAKERS)
+    assert "尚未登记姓名" not in info
+
+
+def test_build_speakers_info_registered_name_not_marked_as_unknown():
+    """已注册的人名不能被标成"未登记"。"""
+    info = build_speakers_info("张三", SPEAKERS, auto_id_prefix="unk_")
+    assert "尚未登记姓名" not in info
+    assert "- 张三：张三是一个程序员" in info
+
+
 # ------------------------------------------------------------- 配置与归一化
 def test_get_speaker_options_defaults():
     options = get_speaker_options({})

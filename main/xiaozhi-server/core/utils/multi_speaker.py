@@ -210,6 +210,7 @@ def build_speakers_info(
     speakers_config: Optional[Iterable[Any]] = None,
     roster_mode: str = ROSTER_MODE_CURRENT,
     roster_max_speakers: int = 20,
+    auto_id_prefix: str = "",
 ) -> str:
     """生成追加到 system 尾部的 <speakers_info>；无说话人时返回空串。
 
@@ -217,6 +218,12 @@ def build_speakers_info(
       current -> 只列当前说话人一行（默认，最省 token）
       full    -> 列全量花名册（旧行为，受 roster_max_speakers 截断）
       none    -> 只写"当前说话人：X"，不带任何描述
+
+    auto_id_prefix:
+      未注册说话人自动编号的前缀（voiceprint.unknown_id_prefix，默认 "unk_"）。
+      当前说话人命中该前缀时，额外标注"这是未登记的陌生人"，避免大模型把
+      "unk_a1b2c3d4" 当成某个人的名字，也避免它去花名册里找不到而胡编。
+      传空串（默认）时行为与历史完全一致。
     """
     speaker = normalize_speaker(current_speaker, include_unknown=True)
     if not speaker:
@@ -228,6 +235,14 @@ def build_speakers_info(
 
     roster = parse_speakers_config(speakers_config)
     lines = ["<speakers_info>", f"当前说话人：{speaker}"]
+
+    prefix = str(auto_id_prefix or "").strip()
+    is_auto_id = bool(prefix) and speaker.startswith(prefix)
+    if is_auto_id:
+        lines.append(
+            f"- 该说话人尚未登记姓名，{prefix}**** 只是系统分配的临时编号；"
+            f"不要把它当作真实姓名，也不要臆测其身份"
+        )
 
     if mode == ROSTER_MODE_FULL:
         limit = max(0, _as_int(roster_max_speakers, 20))

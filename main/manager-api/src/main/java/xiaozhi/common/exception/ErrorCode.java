@@ -153,6 +153,8 @@ public interface ErrorCode {
     int VOICEPRINT_INTERFACE_ACCESS_FAILED = 10119; // 声纹接口访问失败
     int VOICEPRINT_INTERFACE_FORMAT_ERROR = 10120; // 声纹接口返回内容格式不正确
     int VOICEPRINT_INTERFACE_VALIDATION_FAILED = 10121; // 声纹接口验证失败
+    int VOICEPRINT_UNKNOWN_MODE_INVALID = 10122; // 未注册说话人编号模式只能是 off 或 cluster
+    int VOICEPRINT_UNKNOWN_THRESHOLD_INVALID = 10123; // 未注册说话人自动聚类阈值必须是 0~1 的数字
     int MQTT_SECRET_EMPTY = 10122; // mqtt密钥不能为空
     int MQTT_SECRET_LENGTH_INSECURE = 10123; // mqtt密钥长度不安全
     int MQTT_SECRET_CHARACTER_INSECURE = 10124; // mqtt密钥必须同时包含大小写字母

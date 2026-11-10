@@ -141,6 +141,33 @@ video:
 - **`face_id` 缺失即"没露出可识别人脸"**：不做人脸识别、不写空串、不写 `unknown`、不做模糊兜底。
 - **`speaking` 为启发式结果**：权重/阈值全部在 `video.speaker`，可调参不改代码。
 
+### 4.1 提示词里的标注说明（`<video_annotation>`）
+
+画面上的框、标签和摘要行对模型来说是“外星文”，因此系统提示词里固定带一段
+`<video_annotation>` 说明。它写在模板里、每个连接只渲染一次，**不随轮次变化**，
+所以不影响前缀缓存（prompt prefix cache）。
+
+位置：`agent-base-prompt.txt` 的 `</speaker_recognition>` 与 `<context>` 之间
+（本机个人模板 `data/prompt-local.txt` 同步一份，该文件被 git 忽略、不入库）。
+
+| `video.enable` | `video.analyze` | `video.annotate` | 渲染内容 |
+| --- | --- | --- | --- |
+| false | * | * | 整段不出现，system 提示词与加此功能前**逐字节相同** |
+| true | false | * | 只说明“两段无声录像 + 别把标注念给用户”（此时不产摘要、不画框） |
+| true | true | false | 再加摘要行语义（`人物1` / `说话帧 x/y` / `未露出可识别人脸`） |
+| true | true | true | 再加框与标签图例（红/绿框、细线、浅蓝人脸框、`id=` / `face=` / `speaking` / `silent`） |
+
+两个必须写进提示词的口径差异：
+
+- **摘要行给的是完整 `face_id`（`face_ab12cd34ef56`），画面标签只留后 6 位（`34ef56`）**，
+  提示词里明确说明二者指同一张脸，否则模型无法把人脸编号对上。
+- **`id=` 是每段视频内的跟踪编号，每段从 1 重新开始**，同一个编号在两段视频里未必是同一人；
+  跨段识别同一个人只能靠 `face=` 后缀。
+
+测试：`tests/core/utils/test_prompt_video_annotation.py` 同时覆盖“关闭时逐字节不变”的四级门控
+与“提示词 token ↔ 代码实际输出”的契约校验（`analysis_to_text` / `annotator.build_label` /
+`round.TTS_MESSAGE_TEXT` / 颜色常量），改标签文案忘了改提示词会直接测试失败。
+
 ## 5. ASR 归一化（句子编号 / 内容 / 声纹 id / 时间 [xx,xx]）
 
 ```yaml
@@ -196,7 +223,8 @@ sentences:
 cd xiaozhi-esp32-server/main/xiaozhi-server
 python -m pytest tests/test_video_pipeline.py tests/core/utils/test_video_recorder.py \
   tests/core/utils/test_asr_result.py tests/core/utils/test_video_store.py \
-  tests/test_video_wiring.py tests/e2e/test_three_rounds.py -v
+  tests/test_video_wiring.py tests/core/utils/test_prompt_video_annotation.py \
+  tests/e2e/test_three_rounds.py -v
 ```
 
 | 测试文件 | 覆盖 |
@@ -208,6 +236,7 @@ python -m pytest tests/test_video_pipeline.py tests/core/utils/test_video_record
 | `tests/test_video_wiring.py` | 二进制帧分流、VAD/TTS 打点、hello 能力协商、关闭时零副作用 |
 | `tests/e2e/test_three_rounds.py` | 三轮验收：小智输出段索引 < 用户说话段索引、video_url 块、ASR 结构、会话结束清理、实时性预算 |
 | `tests/test_video_image_fallback.py` | 短视频兜底：抽帧间隔/去重、image_url 块、图片生命周期、长视频回归 |
+| `tests/core/utils/test_prompt_video_annotation.py` | `<video_annotation>` 四级门控（关闭逐字节不变）、提示词 token ↔ 代码输出的契约校验 |
 
 ## 8. 未在本机验证、需真机/真实供应商复核
 

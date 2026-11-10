@@ -283,24 +283,38 @@ class PromptManager:
             )
             self.logger.bind(tag=TAG).debug(f"获取到选择的语言: {language}")
 
+            # 视频标注说明的开关：模板里的 <video_annotation> 段按这三个值决定渲染深度。
+            # 默认值与 VideoSession.__init__ 保持一致（enable=False / analyze=True / annotate=True），
+            # 保证不配置 video 节时渲染结果与历史完全一致。
+            video_cfg = self.config.get("video") or {}
+            video_flags = {
+                "video_enabled": bool(video_cfg.get("enable", False)),
+                "video_analyze": bool(video_cfg.get("analyze", True)),
+                "video_annotate": bool(video_cfg.get("annotate", True)),
+            }
+
             # 替换模板变量
+            # 合并成一个 dict 后单次展开：多个 ** 展开遇到重名键会抛 TypeError，
+            # 而 kwargs 里未来可能传入与显式参数同名的键（例如 emoji_enabled）。
+            # 优先级：显式参数 < video_flags < 调用方 kwargs。
+            render_vars: Dict[str, Any] = {
+                "base_prompt": user_prompt,
+                "current_time": "{{current_time}}",
+                "today_date": today_date,
+                "today_weekday": today_weekday,
+                "lunar_date": lunar_date,
+                "local_address": local_address,
+                "weather_info": weather_info,
+                "emojiList": EMOJI_List,
+                "device_id": device_id,
+                "client_ip": client_ip,
+                "dynamic_context": self.context_data,
+                "language": language,
+            }
+            render_vars.update(video_flags)
+            render_vars.update(kwargs)
             template = Template(self.base_prompt_template)
-            enhanced_prompt = template.render(
-                base_prompt=user_prompt,
-                current_time="{{current_time}}",
-                today_date=today_date,
-                today_weekday=today_weekday,
-                lunar_date=lunar_date,
-                local_address=local_address,
-                weather_info=weather_info,
-                emojiList=EMOJI_List,
-                device_id=device_id,
-                client_ip=client_ip,
-                dynamic_context=self.context_data,
-                language=language,
-                *args,
-                **kwargs,
-            )
+            enhanced_prompt = template.render(*args, **render_vars)
             device_cache_key = f"device_prompt:{device_id}"
             self.cache_manager.set(
                 self.CacheType.DEVICE_PROMPT, device_cache_key, enhanced_prompt

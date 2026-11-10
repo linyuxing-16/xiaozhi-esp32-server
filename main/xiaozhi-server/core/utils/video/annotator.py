@@ -57,12 +57,7 @@ def draw_annotations(
 
         # 标签要能被多模态模型读出来：字号随画面放大、face_id 只留短后缀、
         # 文字背后垫一块实心底板（否则小画面 + H.264 压缩后完全糊掉）。
-        label_parts = [f"id={obj.get('person_id', '?')}"]
-        face_id = obj.get("face_id")
-        if face_id:
-            label_parts.append(f"face={short_face_id(face_id)}")
-        label_parts.append("speaking" if speaking else "silent")
-        label = " ".join(label_parts)
+        label = build_label(obj.get("person_id"), obj.get("face_id"), speaking)
         label = fit_label(label, width)
 
         scale, thickness = _label_style(width)
@@ -112,6 +107,25 @@ def short_face_id(face_id: str, keep: int = 6) -> str:
     """face_id 太长会撑出画面，只保留可辨识的后缀。"""
     text = str(face_id)
     return text if len(text) <= keep * 2 else text[-keep:]
+
+
+def build_label(
+    person_id, face_id: Optional[str] = None, speaking: bool = False
+) -> str:
+    """拼一帧里某个人的画面标签。
+
+    形如 id=1 face=34ef56 speaking / id=2 silent。
+
+    这是"画面上写什么字"的唯一来源：系统提示词里的 <video_annotation>
+    说明必须与这里保持一致，test_prompt_video_annotation.py 会做契约校验。
+    person_id 缺失时写 ?，face_id 缺失（没露出可识别人脸）时整个 face=
+    段省略，不写空值占位。
+    """
+    parts = [f"id={person_id if person_id is not None else '?'}"]
+    if face_id:
+        parts.append(f"face={short_face_id(face_id)}")
+    parts.append("speaking" if speaking else "silent")
+    return " ".join(parts)
 
 
 def fit_label(label: str, frame_width: int) -> str:

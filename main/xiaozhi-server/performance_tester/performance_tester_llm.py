@@ -7,6 +7,7 @@ import concurrent.futures
 from typing import Dict, Optional
 import yaml
 import aiohttp
+from jinja2 import Template
 from tabulate import tabulate
 from core.utils.llm import create_instance as create_llm_instance
 from config.settings import load_config
@@ -42,20 +43,25 @@ class LLMPerformanceTester:
             )
             with open(prompt_file, "r", encoding="utf-8") as f:
                 content = f.read()
-                # 替换模板变量为测试值
-                content = content.replace(
-                    "{{base_prompt}}", "你是小智，一个聪明可爱的AI助手"
+                # 用 Jinja 渲染模板变量为测试值。
+                # 不能用 str.replace：模板里还有 {%- if ... %} 条件块，
+                # 直接 replace 会把这些标签字面量泄漏进被测的提示词。
+                # 性能测试只测文本 LLM，视频标注说明一律不渲染。
+                template = Template(content)
+                return template.render(
+                    base_prompt="你是小智，一个聪明可爱的AI助手",
+                    emojiList="😀,😃,😄,😁,😊,😍,🤔,😮,😱,😢,😭,😴,😵,🤗,🙄",
+                    current_time="2024年8月17日 12:30:45",
+                    today_date="2024年8月17日",
+                    today_weekday="星期六",
+                    lunar_date="甲辰年七月十四",
+                    local_address="北京市",
+                    weather_info="今天晴，25-32℃",
+                    emoji_enabled=True,
+                    video_enabled=False,
+                    video_analyze=False,
+                    video_annotate=False,
                 )
-                content = content.replace(
-                    "{{emojiList}}", "😀,😃,😄,😁,😊,😍,🤔,😮,😱,😢,😭,😴,😵,🤗,🙄"
-                )
-                content = content.replace("{{current_time}}", "2024年8月17日 12:30:45")
-                content = content.replace("{{today_date}}", "2024年8月17日")
-                content = content.replace("{{today_weekday}}", "星期六")
-                content = content.replace("{{lunar_date}}", "甲辰年七月十四")
-                content = content.replace("{{local_address}}", "北京市")
-                content = content.replace("{{weather_info}}", "今天晴，25-32℃")
-                return content
         except Exception as e:
             print(f"无法加载系统提示词文件: {e}")
             return "你是小智，一个聪明可爱的AI助手。请用温暖友善的语气回复用户。"

@@ -228,6 +228,7 @@ Websocket接口地址: wss://2662r3426b.vicp.fun/xiaozhi/v1/
 | 智能对话 | 支持多种LLM(大语言模型)，实现智能对话 |
 | 视觉感知 | 支持多种VLLM(视觉大模型)，实现多模态交互 |
 | 视频理解 | [视频管线](docs/video-pipeline.md)：设备上行视频（type=2 二进制通道）→ 自动录制并在说话起止对齐音画 → YOLO+跟踪+人脸识别+说话人判定 → 视频与 ASR 文本拼成一条多模态消息交给 LLM（画面标注含义写入系统提示词）；会话结束统一清理 |
+| 普通视觉模型看视频 | [分镜图路径](docs/video-pipeline.md#8-普通视觉模型分镜图路径videomultimodal)：供应商只能读图片时，把视频压成 **1–2 张宫格图 + 一份时间码清单**（切点扫描 → 一帧一镜头 → 格子大小按切点密度 1/1…1/8 → 按行打包），以标准 `image_url` 发出；30 秒片段约 233 token/张，`video.multimodal.mode` 可切回原样 `video_url` |
 | 意图识别 | 支持外挂的大模型意图识别、大模型自主函数调用，提供插件化意图处理机制 |
 | 记忆系统 | 支持本地短期记忆、mem0ai接口记忆、PowerMem智能记忆，具备记忆总结功能 |
 | 知识库 | 支持RAGFlow知识库，让大模型判断需要调度知识库后再回答 |
@@ -283,9 +284,13 @@ Websocket接口地址: wss://2662r3426b.vicp.fun/xiaozhi/v1/
 | 使用方式 | 说明 | 配置项 |
 |:---:|:---|:---|
 | openai 兼容网关（`video_url` 内容块） | 视频以 base64 内联放入 `video_url`，原样发送、不设体积上限、不截断 | `LLM.VideoLLM` 或 `video.provider` |
+| 任意视觉模型（`image_url` 宫格图） | 把视频压成宫格图 + 时间码清单发出，普通视觉模型也能读；`mode: auto` 时按供应商能力自动选择 | `video.multimodal.mode` |
 | MockVideoLLM | 记录 messages 原文并返回预定回复，供自动化验收 | `LLM.MockVideoLLM` |
 
 接入方式与验证步骤见 [视频管线文档](docs/video-pipeline.md)。
+
+> **视频以什么形式交给 LLM** 由 `video.multimodal.mode` 决定：`video_url`（原样）、`storyboard`（宫格图 + 清单）、
+> `auto`（默认，按供应商能力自动选）、`off`（只发 ASR 文本）。
 
 ---
 

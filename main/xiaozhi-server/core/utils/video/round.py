@@ -35,9 +35,18 @@ def put_round_messages(
         dialogue.put(Message(role="user", content=query, speaker=speaker))
         return
 
-    # 短视频兜底时 attachments() 给的是 image 块，长视频是 video 块，这里不区分；
+    # 三种媒体形态（分镜图 / 短视频抽帧图片 / 原样视频）在这里一视同仁：
+    # 都由 media_attachments() 转成附件，再由 build_content_blocks 按 mode 决定发哪个。
+    # 只判断"有没有"时**必须把分镜也算进去**，否则 storyboard 模式下会退化成纯文本消息
+    # （has_video 为 True 却一条附件都没传，图就白生成了）。
     # 小智输出段必须先写入，其索引才能严格小于用户说话段。
-    if artifacts.tts_video or artifacts.tts_images:
+    has_tts_media = bool(
+        artifacts.tts_video or artifacts.tts_images or artifacts.tts_storyboard
+    )
+    has_user_media = bool(
+        artifacts.user_video or artifacts.user_images or artifacts.user_storyboard
+    )
+    if has_tts_media:
         dialogue.put(
             Message(
                 role="user",
@@ -47,10 +56,11 @@ def put_round_messages(
                     artifacts.tts_video,
                     artifacts.tts_images,
                     artifacts.tts_analysis,
+                    artifacts.tts_storyboard,
                 ),
             )
         )
-    if artifacts.user_video or artifacts.user_images:
+    if has_user_media:
         dialogue.put(
             Message(
                 role="user",
@@ -61,6 +71,7 @@ def put_round_messages(
                     artifacts.user_video,
                     artifacts.user_images,
                     artifacts.user_analysis,
+                    artifacts.user_storyboard,
                 ),
             )
         )

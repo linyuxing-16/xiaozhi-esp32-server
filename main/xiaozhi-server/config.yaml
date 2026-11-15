@@ -1395,3 +1395,44 @@ video:
     model_name: ""
     api_key: ""
 
+  # ===== 多模态投喂形态（决定"视频以什么形式交给 LLM"）=====
+  # 背景：原样发 video_url（base64 内联）只有"支持视频的网关"能吃（如 minimax-m3）；
+  # 普通视觉模型（GPT-4o / Qwen-VL / GLM-4V / 本地 vLLM）只认 image_url 内容块。
+  # 分镜路径把一段视频压成 1-2 张宫格图 + 一份带时间码的清单：
+  #   切点扫描 → 一帧=一个镜头 → 格子大小按切点密度（1/1…1/8）→ 按行打包 → 拼图 + 清单
+  # 30 秒 10fps 的片段通常 1-2 张图（约 233 token/张），而不是 300 张抽帧。
+  multimodal:
+    # 投喂形态：
+    #   video_url  = 原样 video_url + base64（旧行为，需要网关支持视频）
+    #   storyboard = 宫格图 + 时间码清单（普通视觉模型可用）
+    #   auto       = 供应商声明 supports_video 时走 video_url，否则走 storyboard（默认）
+    #   off        = 不发任何画面，只发 ASR 文本
+    mode: auto
+
+    # 档位策略：full 每帧升一档 / standard 只把 1 档压成 1/2 / compact 每帧降一档（默认）
+    #           native 按密度原样 / skim 全部 1/8 且无积分帧 / brief 全部 1/8 且压进一张图
+    strategy: compact
+
+    # 张数上限（0 = 不限）。单段受 max_segment_ms（默认 60s）约束，
+    # 2 张图 + 一份清单约 450-500 token；超出上限时先压档位、再合并最短段。
+    max_images: 2
+
+    # 单图像素预算（360000 = 约 798x443，≈ 233 token）。
+    # 低于 544x544 按地板计价，画更小一分钱不省、只会更糊。
+    budget: 360000
+
+    # 画布单边上限（像素）
+    max_canvas_side: 800
+
+    # 切点判定下限（0-255）：80 适合纪录片/长镜头/摄像头实拍，60 适合短视频/快剪
+    cut_floor: 80
+
+    # 清单最多列多少格（0 = 全列）。格数很多时可截断，避免清单本身吃掉太多上下文
+    max_cells: 0
+
+    # 分镜图编码压缩级别（0-9）：3 是速度与体积的折中
+    png_compression: 3
+
+    # 段内最长时长（毫秒）：超过就不出分镜，退回纯文本（与 max_segment_ms 同口径）
+    max_span_ms: 60000
+

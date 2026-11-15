@@ -84,6 +84,12 @@ User turns arrive as `{"speaker":"...", "content":"..."}` (speaker = who is talk
 Some user turns carry footage from the device camera: a video, or a few still frames when the clip is very short. The footage is silent — everything spoken is already in the text of the same turn.
 
 One turn can carry two clips from the same camera: one recorded while you were speaking (its text is [小智（设备）输出音频时段的摄像头录像，无声]) and one recorded while the user was speaking (its text is what the user said).
+{%- if video_storyboard %}
+
+The footage usually arrives as **storyboard images** instead of a video: each image is a contact sheet of several moments from the clip, side by side, and each moment is a numbered cell. Cells differ in size on purpose — a big cell is a long take, a small cell is a fast cut, so the layout itself tells you the rhythm.
+
+The turn also carries a text index that maps every cell to its exact time, e.g. cell 7 = 00:12.00-00:12.27. When you answer "what happened at 0:12", read it off that index and the matching cell — do not guess the ordering from the image alone. The index covers the whole clip, so it is correct even when the images only show some moments.
+{%- endif %}
 {%- if video_analyze %}
 
 Such turns may also end with a machine-generated summary line, e.g. [用户说话视频] 共 30 帧，检出 1 人：人物1（人脸:face_ab12cd34ef56，说话帧 20/30）。人物1 is the same person as label id=1 on the boxes; 说话帧 20/30 means that person was judged to be speaking in 20 of the 30 frames; 未露出可识别人脸 means no recognizable face was visible.

@@ -238,7 +238,126 @@ python -m pytest tests/test_video_pipeline.py tests/core/utils/test_video_record
 | `tests/test_video_image_fallback.py` | 短视频兜底：抽帧间隔/去重、image_url 块、图片生命周期、长视频回归 |
 | `tests/core/utils/test_prompt_video_annotation.py` | `<video_annotation>` 四级门控（关闭逐字节不变）、提示词 token ↔ 代码输出的契约校验 |
 
-## 8. 未在本机验证、需真机/真实供应商复核
+## 8. 普通视觉模型：分镜图路径（`video.multimodal`）
+
+### 8.1 解决的问题
+
+上面那条链路把视频**原样**以 `video_url`（base64 内联）发给供应商。这条路只有「支持视频的网关」
+（如 minimax-m3）能吃；普通视觉模型（GPT-4o / Qwen-VL / GLM-4V / 本地 vLLM）只认 `image_url`
+内容块，收到 `video_url` 会报错或直接忽略。而「逐帧抽图」在 10fps、几十秒的片段上会把 token 打爆。
+
+分镜路径借用 `dsh-video-storyboard` 的思路，把一段视频压成 **1–2 张宫格图 + 一份时间码清单**：
+
+```
+切点扫描（64×36 缩略帧，运动补偿打分）
+  └─> 一帧 = 一个镜头（真切点切段 + 积分假切点补采样）
+        └─> 格子边长 = 该处的切点密度（1/1 … 1/8）
+              └─> 按行 DP 打包进尽量少的方形画布
+                    └─> 拼图（5×7 点阵烧格子编号）+ 清单（cell N = 00:12.00-00:12.27）
+```
+
+一条 30 秒 / 10fps（300 帧）的片段：**1 张图 ≈ 233 token**，而不是 300 张图或一整段 base64 视频。
+
+### 8.2 四种投喂形态
+
+| `mode` | 发出什么 | 适用 |
+| --- | --- | --- |
+| `video_url` | `video_url` 内容块 + base64（**旧行为**） | 网关声明支持视频 |
+| `storyboard` | `image_url` 宫格图 + 清单文本块 | 普通视觉模型 |
+| `auto`（默认） | 供应商 `supports_video=True` 走 `video_url`，否则走 `storyboard` | 不想手动判断时 |
+| `off` | 只发 ASR 文本，不发任何画面 | 省 token / 隐私 |
+
+`auto` 的判定依据是 LLM 适配器上的类属性 `supports_video`（`core/providers/llm/base.py`，默认 `False`；
+`video_url` 与 `MockVideoLLM` 覆盖成 `True`）。解析在 `ConnectionHandler._apply_multimodal_mode()`，
+结果写回 `Dialogue.multimodal_mode` 与 `VideoSession.storyboard_mode`，**渲染与组装两侧读同一个值**。
+
+### 8.3 配置
+
+```yaml
+video:
+  multimodal:
+    mode: auto            # video_url | storyboard | auto | off
+    strategy: compact     # full/standard/compact/native/skim/brief
+    max_images: 2         # 张数上限（0 = 不限）；超了先压档位、再合并最短段
+    budget: 360000        # 单图像素预算（≈798×443，约 233 token）
+    max_canvas_side: 800
+    cut_floor: 80         # 切点下限：80 纪录片/长镜头/摄像头实拍，60 短视频/快剪
+    max_cells: 0          # 清单最多列多少格（0 = 全列）
+    png_compression: 3
+    max_span_ms: 60000
+```
+
+### 8.4 模块清单（`core/utils/video/storyboard/`）
+
+| 文件 | 职责 |
+| --- | --- |
+| `scan.py` | 逐帧画面差异 → 切点 + 逐帧分数（运动补偿 `mc` 口径，吃已解码的帧） |
+| `tiers.py` | 切点密度 → 档位 1..8；画布尺寸；图片 token；积分采样点；段序列 |
+| `pack.py` | 档位序列 → 归一化矩形（`UNIT=840` 的按行精确最优 DP） |
+| `sheet.py` | 矩形 + 帧 → RGB 画布（点阵编号）+ cover 缩放 + PNG 编码 |
+| `manifest.py` | 结果 → 带时间码的文本清单 |
+| `compose.py` | 编排：解码 → 扫描 → 档位 → 排布 → 贴图 → 落盘 → 清单 |
+
+移植自 `dsh-video-storyboard`（Apache-2.0），**逐值对齐**原版：`pack.solve()` 与 `tiers.*` 的
+金样例由 `tests/core/utils/test_storyboard_pack.py` 锁定。
+
+与原版的差异只有两处（都在 `scan.py` / `sheet.py` 的取流方式上）：
+
+- 原版 spawn ffmpeg 流式解码；这里直接吃 `cv2` 已解码的帧（调用方只解码一次，出图与扫描共用）；
+- 原版的 `extractFrameRaw` 用 ffmpeg 做 cover 裁切；这里是 `cv2.resize(INTER_AREA)` + 居中裁切。
+
+**打分口径必须与原版一致**（扫描尺寸 64×36、`score_mode=mc`、`tau=15`、`radius=2`、
+`BAR_MEAN=16`/`BAR_MAX=24`/`BAR_CAP=0.35`、`REF_V=160`/`GAIN_MAX=3`），否则切点数会对不上。
+
+### 8.5 与既有链路的关系
+
+- **标注视频照常产出**：分镜是**并列的第二条输出**，YOLO / 人脸 / 说话人那条链路完全不变
+  （`analyze=true` 时照样生成标注视频与逐帧 JSON）；
+- **短视频兜底优先**：段时长 < `image_fallback_max_ms`（默认 500ms）时走既有的「抽帧发图片」，
+  不分镜（那条路已有网关实测依据）；
+- **生命周期复用**：分镜图同样登记进 `VideoStore`，会话 `close()` 时一并删除（对应⑥）；
+- **消息顺序不变**：⑤ 小智输出段仍在 ④ 用户说话段之前写入 `dialogue`，
+  分镜图挂在各自消息的 `attachments` 里，索引关系天然保持。
+
+### 8.6 提示词
+
+`agent-base-prompt.txt` 的 `<video_annotation>` 段里新增一级门控 `{%- if video_storyboard %}`，
+说明「画面是宫格图、格子大小代表镜头长短、清单给出每格的准确时间」。
+
+| `video.enable` | `mode` | 渲染内容 |
+| --- | --- | --- |
+| false | * | 整段不出现（与加此功能前**逐字节相同**） |
+| true | `video_url` / `off` | 不含分镜说明 |
+| true | `storyboard` / `auto` | 追加分镜说明 |
+
+### 8.7 测试
+
+```bash
+cd xiaozhi-esp32-server/main/xiaozhi-server
+python -m pytest tests/core/utils/test_storyboard_pack.py \
+  tests/core/utils/test_storyboard_scan.py \
+  tests/core/utils/test_storyboard_compose.py \
+  tests/core/utils/test_storyboard_multimodal.py \
+  tests/core/utils/test_storyboard_session.py -q
+```
+
+| 测试文件 | 覆盖 |
+| --- | --- |
+| `test_storyboard_pack.py` | 与 JS 原版的**金样例对拍**（bins/fill/area）、档位策略、段合并、积分阈值绝对性 |
+| `test_storyboard_scan.py` | 合成素材：硬切全检出、匀速运镜 0 刀、静态 0 刀、黑边检测、HSV 逐元素 |
+| `test_storyboard_compose.py` | 300 帧 → 1–2 张 PNG、格子数=清单行数、时间码单调、`max_images`、异常降级 |
+| `test_storyboard_multimodal.py` | 四种 mode 的内容块形态；`video_url` 模式**逐字节不变**；`auto` 两分支 |
+| `test_storyboard_session.py` | 会话接线：产物登记、会话结束删除、`video_url` 模式零副作用 |
+
+### 8.8 未在本机验证
+
+1. **真实摄像头素材的切点质量**：测试用的是程序生成的合成素材（硬切/运镜/静态），
+   真实室内场景（光线变化、遮挡、噪声）下的切点数需要真机素材复核；
+2. **不同视觉模型对宫格图的识别率**：清单格式沿用原版（`cell N = 00:12.00-00:12.27`），
+   原版已在 DeepSeek 视觉模型上实测，但**本机未接入其他厂商模型验证**；
+3. **与原版 JS 的切点数对拍**：`pack`/`tiers` 已逐值对齐，`scan` 的解码路径不同
+   （ffmpeg vs OpenCV），切点数可能有小幅差异，需在真实视频上人工核验一次。
+## 9. 未在本机验证、需真机/真实供应商复核
 
 1. ESP32 真机连续推流 5 分钟不崩、音频链路无退化（固件侧，需真机执行）；
 2. 真实 YOLO / InsightFace 权重下的检出率与耗时（本机未安装 `ultralytics` / `insightface`，

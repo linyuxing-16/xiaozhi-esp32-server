@@ -287,10 +287,19 @@ class PromptManager:
             # 默认值与 VideoSession.__init__ 保持一致（enable=False / analyze=True / annotate=True），
             # 保证不配置 video 节时渲染结果与历史完全一致。
             video_cfg = self.config.get("video") or {}
+            # 分镜说明的门控：mode 非 video_url / off 时才渲染（此时画面是宫格图而不是视频）。
+            # 认不出来的值按 auto 处理，与 core.utils.video.multimodal.resolve_mode 保持同一口径。
+            multimodal_mode = str(
+                ((video_cfg.get("multimodal") or {}).get("mode")) or "auto"
+            ).strip().lower()
+            storyboard_on = multimodal_mode not in ("video_url", "off") and bool(
+                video_cfg.get("enable", False)
+            )
             video_flags = {
                 "video_enabled": bool(video_cfg.get("enable", False)),
                 "video_analyze": bool(video_cfg.get("analyze", True)),
                 "video_annotate": bool(video_cfg.get("annotate", True)),
+                "video_storyboard": storyboard_on,
             }
 
             # 替换模板变量

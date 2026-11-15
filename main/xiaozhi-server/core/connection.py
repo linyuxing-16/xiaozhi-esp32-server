@@ -255,6 +255,36 @@ class ConnectionHandler:
                 f"当前为 {selected}，视频消息不会发给该网关（如需生效请改为 VideoLLM）"
             )
 
+    def _apply_multimodal_mode(self):
+        """按"供应商是否有视频能力"解析 video.multimodal.mode，并写回对话与视频会话。
+
+        mode=auto 时：供应商声明 supports_video 就走原样 video_url（历史行为不变），
+        否则把视频压成宫格图 + 时间码清单（普通视觉模型也能读）。
+        这里集中解析一次，渲染与组装两侧读同一个结果，避免两处判断漂移。
+        """
+        try:
+            from core.utils.video.multimodal import resolve_mode
+
+            supports_video = bool(getattr(self.llm, "supports_video", False))
+            mode = resolve_mode(self.config.get("video") or {}, supports_video)
+            if getattr(self, "dialogue", None) is not None:
+                self.dialogue.multimodal_mode = mode
+            video_session = getattr(self, "video_session", None)
+            if video_session is not None:
+                video_session.storyboard_mode = mode
+            if mode == "storyboard":
+                self.logger.bind(tag=TAG).info(
+                    f"[video] 多模态投喂形态=storyboard"
+                    f"（供应商 supports_video={supports_video}）："
+                    f"视频将压成宫格图 + 时间码清单发出"
+                )
+            elif mode == "off":
+                self.logger.bind(tag=TAG).info(
+                    "[video] 多模态投喂形态=off：画面内容不会发给供应商，只发 ASR 文本"
+                )
+        except Exception as e:  # noqa: BLE001 - 解析失败一律退回旧行为
+            self.logger.bind(tag=TAG).warning(f"[video] 解析多模态模式失败，沿用 video_url: {e}")
+
     def _init_video_session(self):
         """创建视频会话（配置 video.enable=true 时生效）。"""
         video_config = self.config.get("video") or {}
@@ -263,9 +293,13 @@ class ConnectionHandler:
         try:
             self._apply_video_provider_config(video_config)
             self.video_session = VideoSession(self.config, session_id=self.session_id)
+            # 若 LLM 实例已就绪（复用连接的场景），立刻把多模态形态同步到新会话
+            if getattr(self, "llm", None) is not None:
+                self._apply_multimodal_mode()
             self.logger.bind(tag=TAG).info(
                 f"视频会话已初始化（fps={self.video_session.fps}, "
-                f"analyze={self.video_session.analyze}）"
+                f"analyze={self.video_session.analyze}, "
+                f"multimodal={getattr(self, 'dialogue', None) and self.dialogue.multimodal_mode}）"
             )
         except Exception as e:
             self.video_session = None
@@ -1037,6 +1071,7 @@ class ConnectionHandler:
             self.asr = modules["asr"]
         if modules.get("llm", None) is not None:
             self.llm = modules["llm"]
+            self._apply_multimodal_mode()
         if modules.get("intent", None) is not None:
             self.intent = modules["intent"]
         if modules.get("memory", None) is not None:

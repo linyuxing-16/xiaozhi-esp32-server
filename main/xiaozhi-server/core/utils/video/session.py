@@ -59,46 +59,72 @@ class RoundArtifacts:
     # 以 code 11133 拒绝），改为每 0.1s 抽一帧，以图片内容块发送。
     user_images: List[str] = field(default_factory=list)
     tts_images: List[str] = field(default_factory=list)
+    # 分镜路径（video.multimodal.mode != "video_url"）：每段压成 1-2 张宫格图 + 一份时间码清单，
+    # 交给普通视觉模型（只能读 image_url 内容块的那种）。见 core/utils/video/storyboard/。
+    user_storyboard: Optional[dict] = None
+    tts_storyboard: Optional[dict] = None
     asr: Optional[dict] = None
     notes: List[str] = field(default_factory=list)
 
     @property
     def has_video(self) -> bool:
-        """是否带有多模态内容（视频或图片）。"""
+        """是否带有多模态内容（视频 / 图片 / 分镜图）。"""
         return bool(
             self.user_video
             or self.tts_video
             or self.user_images
             or self.tts_images
+            or self.user_storyboard
+            or self.tts_storyboard
         )
 
     @staticmethod
     def media_attachments(
-        kind: str, video: Optional[str], images: Sequence[str], analysis: Optional[dict]
+        kind: str,
+        video: Optional[str],
+        images: Sequence[str],
+        analysis: Optional[dict],
+        storyboard: Optional[dict] = None,
     ) -> List[dict]:
-        """一段（用户说话段或小智输出段）的附件：有图片就发图片，否则发视频。"""
+        """一段（用户说话段或小智输出段）的附件。
+
+        优先级：分镜（普通视觉模型）> 图片（短视频兜底）> 视频（原样 video_url）。
+        **分镜与视频两者都有时同时返回**：由 build_content_blocks 按 mode 决定发哪个，
+        这样同一份 RoundArtifacts 在两种模式下都能用（不需要在渲染阶段就知道模式）。
+        """
+        result: List[dict] = []
+        if storyboard and storyboard.get("images"):
+            result.append(
+                {
+                    "type": "storyboard",
+                    "kind": kind,
+                    "images": list(storyboard["images"]),
+                    "manifest": storyboard.get("manifest") or "",
+                    "analysis": analysis,
+                }
+            )
         if images:
-            return [
+            result.extend(
                 {"type": "image", "kind": kind, "path": path, "analysis": analysis}
                 for path in images
-            ]
+            )
         if video:
-            return [
+            result.append(
                 {"type": "video", "kind": kind, "path": video, "analysis": analysis}
-            ]
-        return []
+            )
+        return result
 
     def attachments(self) -> List[dict]:
         """组装成 Message.attachments（小智输出段在前、用户说话段在后，与消息列表顺序一致）。"""
         result: List[dict] = []
         result.extend(
             self.media_attachments(
-                "tts", self.tts_video, self.tts_images, self.tts_analysis
+                "tts", self.tts_video, self.tts_images, self.tts_analysis, self.tts_storyboard
             )
         )
         result.extend(
             self.media_attachments(
-                "user", self.user_video, self.user_images, self.user_analysis
+                "user", self.user_video, self.user_images, self.user_analysis, self.user_storyboard
             )
         )
         return result
@@ -135,6 +161,10 @@ class VideoSession:
         self.image_fallback_interval_ms = max(
             1, int(video_config.get("image_fallback_interval_ms", 100))
         )
+        # 分镜（普通视觉模型路径）：mode 由连接层按供应商能力解析后注入；
+        # 这里只保存分镜自己的参数。None 表示"本轮还没判定"，此时按 video_url 处理。
+        self.multimodal_config = dict(video_config.get("multimodal") or {})
+        self.storyboard_mode: Optional[str] = None
 
         self._frames = FrameBuffer(self.max_frames)
         self._pcm: List[PcmFrame] = []
@@ -317,11 +347,15 @@ class VideoSession:
                 artifacts.user_video,
                 artifacts.user_images,
                 artifacts.user_analysis,
+                artifacts.user_storyboard,
             ) = self._render_and_analyze(
                 "user", user_span, frames, pcm_frames, segments, artifacts
             )
             self._register_media(
-                "user", artifacts.user_video, artifacts.user_images
+                "user",
+                artifacts.user_video,
+                artifacts.user_images,
+                artifacts.user_storyboard,
             )
         elif user_span is not None:
             artifacts.notes.append("用户说话段没有视频帧，仅保留音频与 ASR 结果")
@@ -332,10 +366,16 @@ class VideoSession:
                 artifacts.tts_video,
                 artifacts.tts_images,
                 artifacts.tts_analysis,
+                artifacts.tts_storyboard,
             ) = self._render_and_analyze(
                 "tts", tts_span, frames, pcm_frames, [], artifacts
             )
-            self._register_media("tts", artifacts.tts_video, artifacts.tts_images)
+            self._register_media(
+                "tts",
+                artifacts.tts_video,
+                artifacts.tts_images,
+                artifacts.tts_storyboard,
+            )
 
         self.store.prune_rounds(self.session_id, self.round_index)
 
@@ -356,19 +396,38 @@ class VideoSession:
         pcm_frames: Sequence[PcmFrame],
         segments: Sequence[SpeechSegment],
         artifacts: RoundArtifacts,
-    ) -> Tuple[Optional[str], List[str], Optional[dict]]:
+    ) -> Tuple[Optional[str], List[str], Optional[dict], Optional[dict]]:
         start_ms, end_ms = span
+        # off 模式：画面一律不发（只发 ASR 文本），因此**不做任何渲染/分析**。
+        # 否则 ffmpeg 封装 + YOLO 推理全部白跑一遍，产物最后被 build_content_blocks 丢掉。
+        if self.storyboard_mode == "off":
+            return None, [], None, None
         window = [f for f in frames if start_ms <= f.timestamp_ms <= end_ms]
         if not window:
             # 时间窗内没有帧：退化为"区间前最近的一批帧"
             window = [f for f in frames if f.timestamp_ms <= end_ms][-int(self.fps * 5) :]
         if not window:
-            return None, [], None
+            return None, [], None, None
 
         # 短视频兜底判定：时长低于阈值时不发 mp4（上游网关会以 code 11133 拒绝），
         # 改为每 image_fallback_interval_ms 抽一帧发图片。
         span_ms = max(0, int(end_ms) - int(start_ms))
         image_mode = span_ms < self.image_fallback_max_ms
+
+        # 分镜路径：供应商只认图片内容块时，把整段压成宫格图 + 时间码清单。
+        # 短视频兜底优先级更高（它已有实测依据：<0.5s 的 mp4 会被网关 400 拒绝），
+        # 所以 image_mode 时不分镜。
+        storyboard_payload: Optional[dict] = None
+        if not image_mode and self._storyboard_enabled():
+            if self._storyboard_span_allowed(span):
+                storyboard_payload = self._build_storyboard(
+                    kind, window, span, artifacts
+                )
+            else:
+                artifacts.notes.append(
+                    f"{kind} 段时长 {span_ms}ms 超过 multimodal.max_span_ms，"
+                    f"跳过生成分镜（避免一张图覆盖过长内容）"
+                )
 
         analysis: Optional[dict] = None
         annotated_path: Optional[str] = None
@@ -410,12 +469,22 @@ class VideoSession:
             # 短视频：不生成 mp4，直接按 0.1s 间隔抽帧存成 JPEG 发图片。
             image_paths = self._export_image_frames(kind, span_ms, window, annotated_frames)
             if image_paths:
-                return None, image_paths, analysis
+                return None, image_paths, analysis, storyboard_payload
             artifacts.notes.append(
                 f"{kind} 片段时长 {span_ms}ms 低于 {self.image_fallback_max_ms}ms，"
                 f"抽帧发图片失败，退化为纯文本"
             )
-            return None, [], analysis
+            return None, [], analysis, storyboard_payload
+
+        if storyboard_payload:
+            # 分镜模式下**不把视频块也一起发**：build_content_blocks 会按 mode 只取分镜。
+            # 但视频文件仍要落盘（验收/排查要看），所以照样走下面的封装逻辑。
+            stats = storyboard_payload.get("stats") or {}
+            artifacts.notes.append(
+                f"{kind} 分镜：{stats.get('cells')} 格 / "
+                f"{len(storyboard_payload.get('images') or [])} 张图 / "
+                f"约 {stats.get('tokens_est')} token"
+            )
 
         video_path: Optional[str] = None
         if annotated_path:
@@ -445,7 +514,7 @@ class VideoSession:
             except Exception as exc:  # noqa: BLE001
                 logger.bind(tag=TAG).error(f"[video] {kind} 录制异常: {exc}")
                 artifacts.notes.append(f"{kind} 录制异常: {exc}")
-        return video_path, [], analysis
+        return video_path, [], analysis, storyboard_payload
 
     def _analyze_window(
         self,
@@ -563,13 +632,19 @@ class VideoSession:
         return paths
 
     def _register_media(
-        self, kind: str, video_path: Optional[str], image_paths: Sequence[str]
+        self,
+        kind: str,
+        video_path: Optional[str],
+        image_paths: Sequence[str],
+        storyboard: Optional[dict] = None,
     ) -> None:
         """把本轮产物登记进 VideoStore，会话结束时统一删除。"""
         if video_path:
             self.store.register(video_path, self.session_id, self.round_index, kind)
         for path in image_paths or ():
             self.store.register(path, self.session_id, self.round_index, "image")
+        for path in (storyboard or {}).get("images") or ():
+            self.store.register(path, self.session_id, self.round_index, "storyboard")
 
     def _save_frames_json(self, analysis: dict, kind: str) -> Optional[str]:
         """把 frames[] 结构化结果落盘（内部统一 JSON）。"""
@@ -596,6 +671,66 @@ class VideoSession:
         except OSError as exc:
             logger.bind(tag=TAG).warning(f"[video] 逐帧 JSON 落盘失败: {exc}")
             return None
+
+    # ------------------------------------------------------------ 分镜
+    def _storyboard_enabled(self) -> bool:
+        """本轮是否走分镜路径（供应商没有视频能力，或配置显式要求）。"""
+        return self.storyboard_mode == "storyboard"
+
+    def _storyboard_span_allowed(self, span: Tuple[int, int]) -> bool:
+        """段时长超过 max_span_ms 就不出分镜（事前约束，避免一张图里塞进几分钟内容）。
+
+        配置缺省时退回 max_segment_ms（同一口径）——两者都是"单段最长多久"。
+        """
+        try:
+            limit_ms = int(
+                self.multimodal_config.get("max_span_ms") or self.max_segment_ms
+            )
+        except (TypeError, ValueError):
+            limit_ms = self.max_segment_ms
+        if limit_ms <= 0:
+            return True
+        return (int(span[1]) - int(span[0])) <= limit_ms
+
+    def _build_storyboard(
+        self,
+        kind: str,
+        window: Sequence[VideoFrame],
+        span: Tuple[int, int],
+        artifacts: RoundArtifacts,
+    ) -> Optional[dict]:
+        """把时间窗内的帧压成宫格图 + 时间码清单。失败只降级，不影响对话。"""
+        try:
+            from core.utils.video.storyboard import build_storyboard
+
+            result = build_storyboard(
+                window,
+                span=span,
+                fps=self.fps,
+                config=self.multimodal_config,
+                output_dir=self.output_dir,
+                name=f"{kind}_round{self.round_index}_{self.session_id}",
+                kind=kind,
+            )
+        except Exception as exc:  # noqa: BLE001 - 分镜失败只降级
+            logger.bind(tag=TAG).error(f"[video] {kind} 分镜异常: {exc}")
+            artifacts.notes.append(f"{kind} 分镜异常: {exc}")
+            return None
+        if not result.ok or not result.images:
+            if result.error:
+                artifacts.notes.append(f"{kind} 分镜失败: {result.error}")
+            return None
+        logger.bind(tag=TAG).info(
+            f"[video] {kind} 分镜已生成：{result.stats.get('cells')} 格 / "
+            f"{len(result.images)} 张图 / 约 {result.stats.get('tokens_est')} token / "
+            f"耗时 {result.stats.get('elapsed_ms')}ms"
+        )
+        return {
+            "images": list(result.images),
+            "manifest": result.manifest,
+            "stats": dict(result.stats),
+            "cells": int(result.stats.get("cells") or 0),
+        }
 
     def _get_recorder(self) -> VideoRecorder:
         if self._recorder is None:

@@ -1,10 +1,21 @@
 """多模态消息组装（用户说话段 + 小智输出段）。
 
-视频**原样**以 `video_url` 内容块 + base64 内联交给 OpenAI 兼容网关：
+## 三种投喂形态（由 `video.multimodal.mode` 决定）
 
-    {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,<...>"}}
+1. **video_url（旧行为，默认兼容）**：整段视频原样以 `video_url` 内容块 + base64 内联发出：
 
-不设体积上限、不截断、不降码率。
+       {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,<...>"}}
+
+   不设体积上限、不截断、不降码率。只有"支持视频的网关"（如 minimax-m3）能消费。
+
+2. **storyboard（新能力）**：把视频压成 1-2 张**宫格图** + 一份**时间码清单**，
+   以标准 `image_url` 内容块发出。普通视觉模型（GPT-4o / Qwen-VL / GLM-4V / 本地 vLLM）
+   都能读，token 也从"按视频比特数"变成"每张图约 233 token"。
+
+3. **off**：只发 ASR 文本，不发任何画面。
+
+## 内存
+
 base64 按块拼接，避免同时持有"原始 + 完整 base64"两份大对象造成内存峰值翻倍。
 """
 from __future__ import annotations
@@ -136,20 +147,52 @@ def analysis_to_text(attachments: Sequence[dict]) -> str:
     return "\n".join(lines)
 
 
-def build_content_blocks(text: str, attachments: Sequence[dict]) -> List[Dict[str, Any]]:
+def build_content_blocks(
+    text: str, attachments: Sequence[dict], mode: str = "video_url"
+) -> List[Dict[str, Any]]:
     """把一条消息组装成 OpenAI 兼容的 content 数组。
 
-    顺序：文本块在前，然后按 attachments 顺序插入媒体块（调用方保证小智输出段在用户说话段之前）。
+    顺序：文本块在前，然后按 attachments 顺序插入媒体块（调用方保证小智输出段在用户说话段之前），
+    最后是视觉分析摘要与分镜清单。
+
     附件类型分流（attachment["type"]）：
-    - "video"：video_url 内容块 + base64 内联（原样发送）；
+
+    - "video"：mode == "video_url" 时发 video_url 内容块 + base64 内联（原样发送）；
+      mode == "storyboard" 时**忽略该附件**（同一轮会有 storyboard 附件替代）；
+      mode == "off" 时同样忽略。
     - "image"：image_url 内容块（短视频兜底：<0.5s 的 mp4 会被上游 400 拒绝，
       改为每 0.1s 抽一帧发图片）。
+    - "storyboard"：分镜宫格图（image_url 块）+ 清单（文本块）。
     """
+    mode = str(mode or "video_url").strip().lower()
     blocks: List[Dict[str, Any]] = []
     if text:
         blocks.append(text_block(text))
+    manifests: List[str] = []
     for attachment in attachments or []:
         if not isinstance(attachment, dict):
+            continue
+        kind = str(attachment.get("type") or "video").lower()
+        # 分镜附件：可能有多张图 + 一份清单，清单最后统一拼成一个文本块
+        if kind == "storyboard":
+            if mode == "off":
+                continue
+            manifest = attachment.get("manifest")
+            if manifest:
+                manifests.append(str(manifest))
+            for path in attachment.get("images") or ():
+                if not path or not os.path.exists(path):
+                    logger.bind(tag=TAG).warning(f"[video] 分镜图不存在，跳过: {path}")
+                    continue
+                try:
+                    blocks.append(image_url_block(path))
+                except OSError as exc:
+                    logger.bind(tag=TAG).error(f"[video] 读取分镜图失败 {path}: {exc}")
+            continue
+        if mode == "off":
+            continue
+        # 分镜模式下不再发原始视频块：由同轮的 storyboard 附件替代
+        if kind == "video" and mode == "storyboard":
             continue
         path = attachment.get("path")
         if not path:
@@ -157,7 +200,6 @@ def build_content_blocks(text: str, attachments: Sequence[dict]) -> List[Dict[st
         if not os.path.exists(path):
             logger.bind(tag=TAG).warning(f"[video] 附件不存在，跳过: {path}")
             continue
-        kind = str(attachment.get("type") or "video").lower()
         try:
             if kind == "image":
                 blocks.append(image_url_block(path))
@@ -165,7 +207,37 @@ def build_content_blocks(text: str, attachments: Sequence[dict]) -> List[Dict[st
                 blocks.append(video_url_block(path))
         except OSError as exc:
             logger.bind(tag=TAG).error(f"[video] 读取附件失败 {path}: {exc}")
-    summary = analysis_to_text(attachments or [])
-    if summary:
-        blocks.append(text_block(summary))
+    if mode != "off":
+        # off 的契约是"只发 ASR 文本"：连视觉分析摘要也不带，
+        # 否则模型会收到"检出 2 人、人物1 在说话"这类描述却没有对应画面可看。
+        summary = analysis_to_text(attachments or [])
+        if summary:
+            blocks.append(text_block(summary))
+    if manifests:
+        blocks.append(text_block("\n\n".join(manifests)))
     return blocks
+
+
+def storyboard_attachment(images: Sequence[str], manifest: str, kind: str) -> Dict[str, Any]:
+    """构造一个分镜附件（供 RoundArtifacts.attachments 使用）。
+
+    images 为 PNG 路径列表；manifest 是带时间码的清单文本；kind 为 "user" / "tts"。
+    """
+    return {
+        "type": "storyboard",
+        "kind": kind,
+        "images": list(images or ()),
+        "manifest": manifest or "",
+    }
+
+
+def resolve_mode(config: Optional[dict], supports_video: bool) -> str:
+    """把 video.multimodal.mode 解析成实际生效的模式（video_url / storyboard / off）。
+
+    auto：供应商声明 supports_video 时走 video_url（保持旧行为），否则走 storyboard。
+    认不出来的值一律退回 video_url —— 配置写错不该改变历史行为。
+    """
+    raw = str(((config or {}).get("multimodal") or {}).get("mode") or "auto").strip().lower()
+    if raw in ("video_url", "storyboard", "off"):
+        return raw
+    return "video_url" if supports_video else "storyboard"

@@ -37,6 +37,9 @@ class Dialogue:
         self.current_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         # user 消息里标注说话人的格式：json / text / none（见 multi_speaker 模块）
         self.turn_format = "json"
+        # 多模态投喂形态：video_url（旧行为）/ storyboard（宫格图 + 时间码清单）/ off。
+        # 由 ConnectionHandler 在拿到 LLM 实例后按 video.multimodal.mode 解析并写回这里。
+        self.multimodal_mode = "video_url"
 
     def put(self, message: Message):
         self.dialogue.append(message)
@@ -55,14 +58,16 @@ class Dialogue:
                 }
             )
         elif getattr(m, "attachments", None):
-            # 有视频附件时输出 OpenAI 兼容的 content 数组
+            # 有视频附件时输出 OpenAI 兼容的 content 数组。
+            # mode 由连接层按"供应商是否有视频能力"解析后挂在 Dialogue 上；
+            # 没挂时退回 video_url（与改动前逐字节相同）。
             from core.utils.video.multimodal import build_content_blocks
 
             dialogue.append(
                 {
                     "role": m.role,
                     "content": build_content_blocks(
-                        self._render_content(m), m.attachments
+                        self._render_content(m), m.attachments, getattr(self, "multimodal_mode", "video_url")
                     ),
                 }
             )

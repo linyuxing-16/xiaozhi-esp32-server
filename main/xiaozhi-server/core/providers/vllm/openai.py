@@ -23,16 +23,21 @@ class VLLMProvider(VLLMProviderBase):
             "top_p": (1.0, lambda x: round(float(x), 1)),
         }
 
+        # 只有显式配置的参数才写进请求体，未配置时保持"不传"的原有行为
+        self.explicit_params = {}
         for param, (default, converter) in param_defaults.items():
             value = config.get(param)
             try:
-                setattr(
-                    self,
-                    param,
-                    converter(value) if value not in (None, "") else default,
-                )
+                if value in (None, ""):
+                    setattr(self, param, default)
+                else:
+                    setattr(self, param, converter(value))
+                    self.explicit_params[param] = getattr(self, param)
             except (ValueError, TypeError):
                 setattr(self, param, default)
+
+        # 原样透传给接口的额外参数（如关闭推理：reasoning_effort: "off"）
+        self.extra_body = config.get("extra_body") or {}
 
         model_key_msg = check_model_key("VLLM", self.api_key)
         if model_key_msg:
@@ -57,9 +62,16 @@ class VLLMProvider(VLLMProviderBase):
                 }
             ]
 
-            response = self.client.chat.completions.create(
-                model=self.model_name, messages=messages, stream=False
-            )
+            request_params = {
+                "model": self.model_name,
+                "messages": messages,
+                "stream": False,
+            }
+            request_params.update(self.explicit_params)
+            if self.extra_body:
+                request_params["extra_body"] = self.extra_body
+
+            response = self.client.chat.completions.create(**request_params)
 
             return response.choices[0].message.content
 

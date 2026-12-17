@@ -27,6 +27,10 @@ TTS 首帧   ──> on_tts_start()           TTS 结束 ──> on_tts_stop()  
             会话 close() -> VideoStore.close_session() 删除全部视频（生命周期清理）
 ```
 
+视频会话启用时，设备 MCP 的 `self.camera.take_photo` 不会放进模型可见的工具列表，
+避免视频流已经提供画面后再次触发拍照；其他设备 MCP 工具不受影响。视频会话未启用时，
+拍照工具仍按原行为提供。
+
 ## 2. 模块清单
 
 | 文件 | 职责 |

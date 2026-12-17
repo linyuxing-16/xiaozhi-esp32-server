@@ -77,6 +77,12 @@ class DeviceMCPExecutor(ToolExecutor):
             func_def = tool.get("function", {})
             tool_name = func_def.get("name", "")
 
+            if (
+                self.conn.video_session is not None
+                and tool_name == "self.camera.take_photo"
+            ):
+                continue
+
             if tool_name:
                 tools[tool_name] = ToolDefinition(
                     name=tool_name, description=tool, tool_type=ToolType.DEVICE_MCP

@@ -6,7 +6,11 @@ if TYPE_CHECKING:
     from core.connection import ConnectionHandler
 from ..base import ToolType, ToolDefinition, ToolExecutor
 from plugins_func.register import Action, ActionResponse
+from core.utils.util import sanitize_tool_name
 from .mcp_handler import call_mcp_tool
+
+# 设备上报的工具名会被 mcp_client 清洗成下划线格式（self_camera_take_photo）
+CAMERA_TAKE_PHOTO_TOOL_NAME = sanitize_tool_name("self.camera.take_photo")
 
 
 class DeviceMCPExecutor(ToolExecutor):
@@ -79,7 +83,7 @@ class DeviceMCPExecutor(ToolExecutor):
 
             if (
                 self.conn.video_session is not None
-                and tool_name == "self.camera.take_photo"
+                and tool_name == CAMERA_TAKE_PHOTO_TOOL_NAME
             ):
                 continue
 

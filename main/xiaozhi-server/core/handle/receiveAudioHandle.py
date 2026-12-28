@@ -133,7 +133,11 @@ async def startToChat(conn: "ConnectionHandler", text, speaker=None, sentences=N
     # 准备开始新会话
     conn.client_abort = False
 
-    conn.executor.submit(conn.chat, chat_text, 0, speaker_for_turn)
+    submit_user_chat = getattr(conn, "submit_user_chat", None)
+    if callable(submit_user_chat):
+        submit_user_chat(chat_text, speaker_for_turn)
+    else:
+        conn.executor.submit(conn.chat, chat_text, 0, speaker_for_turn)
 
 
 async def no_voice_close_connect(conn: "ConnectionHandler", have_voice):

@@ -28,6 +28,7 @@ from core.utils.modules_initialize import (
     initialize_asr,
 )
 from core.handle.reportHandle import report, enqueue_tool_report
+from core.handle.sendAudioHandle import send_tts_message
 from core.providers.tts.default import DefaultTTS
 from concurrent.futures import ThreadPoolExecutor
 from core.utils.dialogue import Message, Dialogue
@@ -45,6 +46,10 @@ from core.utils.prompt_manager import PromptManager
 from core.utils.voiceprint_provider import create_voiceprint_provider
 from core.utils.video.session import VideoSession, RoundArtifacts
 from core.utils.video.round import build_video_round, put_round_messages
+from core.utils.video.proactive import (
+    ProactivePresenceGate,
+    parse_proactive_decision,
+)
 from core.utils.util import get_system_error_response
 from core.utils import textUtils
 
@@ -150,6 +155,8 @@ class ConnectionHandler:
         self.video_round: RoundArtifacts | None = None
         self.video_asr_result = None
         self._video_voice_active = False
+        self._proactive_task = None
+        self._proactive_gate = None
 
         # vad相关变量
         self.client_audio_buffer = bytearray()
@@ -179,6 +186,9 @@ class ConnectionHandler:
         self.dialogue.turn_format = self.speaker_options["turn_format"]
         # 保护"追加本轮 user 消息 + 快照 messages"这一临界区，避免抢话时消息顺序错乱
         self._turn_lock = threading.Lock()
+        self._active_user_chats = 0
+        self._active_user_chats_lock = threading.Lock()
+        self._conversation_revision = 0
 
         # tts相关变量
         self.sentence_id = None
@@ -191,6 +201,7 @@ class ConnectionHandler:
 
         # iot相关变量
         self.iot_descriptors = {}
+        self.iot_states = {}
         self.func_handler = None
 
         self.cmd_exit = self.config["exit_commands"]
@@ -289,6 +300,10 @@ class ConnectionHandler:
         """创建视频会话（配置 video.enable=true 时生效）。"""
         video_config = self.config.get("video") or {}
         if not video_config.get("enable", False):
+            if (video_config.get("proactive") or {}).get("enable", False):
+                self.logger.bind(tag=TAG).warning(
+                    "[video] 主动回应已配置，但 video.enable=false，功能不可用"
+                )
             return
         try:
             self._apply_video_provider_config(video_config)
@@ -343,6 +358,13 @@ class ConnectionHandler:
 
             # 启动AEC缓存清理任务
             self._aec_cache_cleanup_task = asyncio.create_task(self._check_aec_cache_expiry())
+            if self.video_session is not None and self.video_session.proactive_enabled:
+                self._proactive_gate = ProactivePresenceGate(
+                    self.video_session.proactive_error_retry_seconds
+                )
+                self._proactive_task = asyncio.create_task(
+                    self._proactive_presence_loop()
+                )
 
             self.welcome_msg = self.config["xiaozhi"]
             self.welcome_msg["session_id"] = self.session_id
@@ -475,6 +497,8 @@ class ConnectionHandler:
         elif isinstance(message, bytes):
             # 视频帧走独立二进制通道（首字节 type=2），与 opus 音频分流
             if self.video_session is not None and self.video_session.push_frame_bytes(message):
+                if self.video_session.proactive_enabled:
+                    self.last_activity_time = time.time() * 1000
                 return
 
             if self.vad is None or self.asr is None:
@@ -1173,6 +1197,176 @@ class ConnectionHandler:
         # 更新系统prompt至上下文
         self.dialogue.update_system_message(self.prompt)
 
+    def submit_user_chat(self, query, speaker=None):
+        """Count queued and running user turns so proactive speech cannot overlap them."""
+        with self._active_user_chats_lock:
+            self._active_user_chats += 1
+            self._conversation_revision += 1
+        try:
+            return self.executor.submit(self._run_user_chat, query, speaker)
+        except Exception:
+            with self._active_user_chats_lock:
+                self._active_user_chats -= 1
+            raise
+
+    def _run_user_chat(self, query, speaker=None):
+        try:
+            return self.chat(query, 0, speaker)
+        finally:
+            with self._active_user_chats_lock:
+                self._active_user_chats -= 1
+
+    def _proactive_is_busy(self) -> bool:
+        with self._active_user_chats_lock:
+            active_user_chats = self._active_user_chats
+        if (
+            active_user_chats
+            or self.client_is_speaking
+            or self.client_have_voice
+            or self._video_voice_active
+            or self.client_abort
+            or self.calling
+        ):
+            return True
+        return bool(
+            self.tts
+            and (
+                not self.tts.tts_text_queue.empty()
+                or not self.tts.tts_audio_queue.empty()
+            )
+        )
+
+    def _proactive_context_unchanged(self, revision: int) -> bool:
+        with self._active_user_chats_lock:
+            return self._conversation_revision == revision
+
+    def _build_proactive_messages(self):
+        """Snapshot the complete dialogue and the latest reported device states."""
+        with self._turn_lock:
+            messages = self.dialogue.get_llm_dialogue_with_memory(
+                None,
+                self.config.get("voiceprint", {}),
+                getattr(self, "_current_turn_speaker", None),
+            )
+        device_state = {
+            name: dict(properties) for name, properties in self.iot_states.items()
+        }
+        with self._active_user_chats_lock:
+            conversation_revision = self._conversation_revision
+        messages.append(
+            {
+                "role": "user",
+                "content": (
+                    "现在检测到有人在设备附近。请根据上面的完整会话历史，以及以下"
+                    "最新已上报的设备状态，判断现在是否值得主动说话。状态未列出的"
+                    "项目视为未知，不要猜测。不要执行任何工具或设备控制。"
+                    "只输出 JSON 对象，格式示例："
+                    '{"should_speak":true,"response":"需要说的话",'
+                    '"cooldown_seconds":30}。should_speak 必须是布尔值；'
+                    "不说话时 response 为空字符串，cooldown_seconds 为 2 到 600 的整数。"
+                    "response 应简短、自然，不要重复刚才已说过的内容。"
+                    "\n最新已上报设备状态："
+                    + json.dumps(device_state, ensure_ascii=False, default=str)
+                ),
+            }
+        )
+        return messages, conversation_revision
+
+    def _request_proactive_decision(
+        self, messages, min_cooldown_seconds, max_cooldown_seconds
+    ):
+        chunks = []
+        for part in self.llm.response(self.session_id, messages):
+            if not isinstance(part, str):
+                raise TypeError("主动回应模型必须返回文本片段")
+            chunks.append(part)
+        return parse_proactive_decision(
+            "".join(chunks),
+            min_cooldown_seconds,
+            max_cooldown_seconds,
+        )
+
+    async def _queue_proactive_speech(self, response):
+        sentence_id = uuid.uuid4().hex
+        self.sentence_id = sentence_id
+        self.client_is_speaking = True
+        try:
+            await send_tts_message(self, "start")
+        except Exception:
+            self.client_is_speaking = False
+            raise
+        self.tts.store_tts_text(sentence_id, response)
+        with self._turn_lock:
+            self.dialogue.put(Message(role="assistant", content=response))
+        self.tts.tts_text_queue.put(
+            TTSMessageDTO(
+                sentence_id=sentence_id,
+                sentence_type=SentenceType.FIRST,
+                content_type=ContentType.ACTION,
+            )
+        )
+        self.tts.tts_text_queue.put(
+            TTSMessageDTO(
+                sentence_id=sentence_id,
+                sentence_type=SentenceType.MIDDLE,
+                content_type=ContentType.TEXT,
+                content_detail=response,
+            )
+        )
+        self.tts.tts_text_queue.put(
+            TTSMessageDTO(
+                sentence_id=sentence_id,
+                sentence_type=SentenceType.LAST,
+                content_type=ContentType.ACTION,
+            )
+        )
+
+    async def _proactive_presence_loop(self):
+        interval = self.video_session.proactive_check_interval_seconds
+        while not self.stop_event.is_set():
+            await asyncio.sleep(interval)
+            if self.video_session is None or self._proactive_gate is None:
+                return
+            person_present = self.video_session.person_present()
+            if self.llm is None or self.tts is None or self.executor is None:
+                self._proactive_gate.try_begin(person_present, busy=True)
+                continue
+            if not self._proactive_gate.try_begin(
+                person_present, busy=self._proactive_is_busy()
+            ):
+                continue
+
+            gate_finished = False
+            try:
+                messages, conversation_revision = self._build_proactive_messages()
+                min_cooldown = self.video_session.proactive_min_cooldown_seconds
+                max_cooldown = self.video_session.proactive_max_cooldown_seconds
+                decision = await self.loop.run_in_executor(
+                    self.executor,
+                    self._request_proactive_decision,
+                    messages,
+                    min_cooldown,
+                    max_cooldown,
+                )
+                self._proactive_gate.complete(decision.cooldown_seconds)
+                gate_finished = True
+                if (
+                    decision.should_speak
+                    and self.video_session.person_present() is True
+                    and not self._proactive_is_busy()
+                    and self._proactive_context_unchanged(conversation_revision)
+                ):
+                    await self._queue_proactive_speech(decision.response)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.logger.bind(tag=TAG).error(
+                    f"[video] 主动回应判断失败，将在 "
+                    f"{self.video_session.proactive_error_retry_seconds} 秒后重试: {exc}"
+                )
+                if not gate_finished:
+                    self._proactive_gate.fail()
+
     def chat(self, query, depth=0, speaker=None):
         """与大模型对话。
 
@@ -1728,6 +1922,14 @@ class ConnectionHandler:
     async def close(self, ws=None):
         """资源清理方法"""
         try:
+            if self._proactive_task and not self._proactive_task.done():
+                self._proactive_task.cancel()
+                try:
+                    await self._proactive_task
+                except asyncio.CancelledError:
+                    pass
+                self._proactive_task = None
+
             # 清理 VAD 连接资源
             if (
                     hasattr(self, "vad")
@@ -1907,6 +2109,9 @@ class ConnectionHandler:
 
     def chat_and_close(self, text):
         """Chat with the user and then close the connection"""
+        with self._active_user_chats_lock:
+            self._active_user_chats += 1
+            self._conversation_revision += 1
         try:
             # Use the existing chat method
             self.chat(text)
@@ -1915,6 +2120,9 @@ class ConnectionHandler:
             self.close_after_chat = True
         except Exception as e:
             self.logger.bind(tag=TAG).error(f"Chat and close error: {str(e)}")
+        finally:
+            with self._active_user_chats_lock:
+                self._active_user_chats -= 1
 
     async def _check_timeout(self):
         """检查连接超时"""

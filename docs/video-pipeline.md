@@ -45,6 +45,7 @@ TTS 首帧   ──> on_tts_start()           TTS 结束 ──> on_tts_stop()  
 | `core/utils/video/scheduler.py` | 三级差异化实时调度 + 自适应降频 |
 | `core/utils/video/pipeline.py` | 产出标注视频 + `frames[]` 结构化 JSON |
 | `core/utils/video/multimodal.py` | `video_url` / `image_url` 内容块 + base64 分块拼接 |
+| `core/utils/video/proactive.py` | 主动回应 JSON 校验、冷却钳制与在场判断门控 |
 | `core/utils/video/store.py` | 视频生命周期与孤儿文件清理 |
 | `core/utils/video/session.py` | 单连接编排（把以上接到 ConnectionHandler） |
 | `core/utils/asr_result.py` | ASR 归一化：编号/内容/声纹id/时间[xx,xx]/time_source |
@@ -64,6 +65,12 @@ video:
   max_segment_ms: 60000
   max_buffer_frames: 600   # 满了丢最旧，永不积压
   analyze: true
+  proactive:
+    enable: false                   # 显式开启主动回应
+    check_interval_seconds: 2       # 检查最近的人物检测结果
+    min_cooldown_seconds: 2
+    max_cooldown_seconds: 600
+    error_retry_seconds: 60         # 模型判断失败时的退避间隔
   annotate: true
   jpeg_quality: 80
   retention_rounds: 0      # 0 = 整个会话保留；N = 只保留最近 N 轮
@@ -98,6 +105,32 @@ video:
 **不设体积上限**：发送前不判体积、不截断、不降码率。
 体积靠 `fps` / `width` / `height` / `max_segment_ms` 事前约束；若网关自身拒绝超大请求，
 按普通 HTTP 错误记录日志。
+
+### 3.1 可选主动回应
+
+主动回应默认关闭。启用时需同时设置 `video.enable: true`、
+`video.analyze: true` 和 `video.proactive.enable: true`。服务端在 WebSocket hello 中协商
+`features.video.proactive_presence`；固件收到启用标志后，待机时保持 WebSocket 并以 1 fps
+发送低频摄像头帧，正常语音会话时恢复配置的帧率。服务端把主动感知视频帧计为连接活动，
+避免空闲超时关闭连接。服务端复用实时人物检测结果，每 2 秒检查最近一次检测；有人且模型冷却到期、
+设备空闲时，才会把完整对话历史和最新已上报的 IoT 设备状态交给主 LLM 判断。
+
+模型必须返回 `should_speak`、`response` 和 `cooldown_seconds`。回答与不回答都会应用模型给出的
+冷却时间，服务端将其限制在 2–600 秒；模型判断失败时记录错误，并按 `error_retry_seconds`
+退避重试。用户正在说话、设备正在播报或有用户聊天任务时会暂缓判断；检测能力不可用时不触发，
+并在日志中说明原因。
+
+```yaml
+video:
+  enable: true
+  analyze: true
+  proactive:
+    enable: true
+    check_interval_seconds: 2
+    min_cooldown_seconds: 2
+    max_cooldown_seconds: 600
+    error_retry_seconds: 60
+```
 
 ## 4. 结构化输出（逐帧给出人物 id / 人脸 id / 是否说话 / 位置坐标）
 
@@ -228,7 +261,8 @@ cd xiaozhi-esp32-server/main/xiaozhi-server
 python -m pytest tests/test_video_pipeline.py tests/core/utils/test_video_recorder.py \
   tests/core/utils/test_asr_result.py tests/core/utils/test_video_store.py \
   tests/test_video_wiring.py tests/core/utils/test_prompt_video_annotation.py \
-  tests/e2e/test_three_rounds.py -v
+  tests/test_video_proactive_connection.py tests/core/utils/test_video_proactive.py \
+  tests/core/utils/test_video_realtime.py tests/e2e/test_three_rounds.py -v
 ```
 
 | 测试文件 | 覆盖 |
@@ -238,6 +272,9 @@ python -m pytest tests/test_video_pipeline.py tests/core/utils/test_video_record
 | `tests/core/utils/test_asr_result.py` | 三种返回形态、time_source、单调不重叠、YAML 渲染 |
 | `tests/core/utils/test_video_store.py` | 会话结束删除、retention_rounds、孤儿兜底 |
 | `tests/test_video_wiring.py` | 二进制帧分流、VAD/TTS 打点、hello 能力协商、关闭时零副作用 |
+| `tests/core/utils/test_video_proactive.py` | 在场门控、冷却钳制、失败退避、设备状态快照 |
+| `tests/test_video_proactive_connection.py` | 完整对话上下文、不污染历史、现有 TTS 路径播报 |
+| `tests/core/utils/test_video_realtime.py` | 实时帧调度与人物在场状态时效性 |
 | `tests/e2e/test_three_rounds.py` | 三轮验收：小智输出段索引 < 用户说话段索引、video_url 块、ASR 结构、会话结束清理、实时性预算 |
 | `tests/test_video_image_fallback.py` | 短视频兜底：抽帧间隔/去重、image_url 块、图片生命周期、长视频回归 |
 | `tests/core/utils/test_prompt_video_annotation.py` | `<video_annotation>` 四级门控（关闭逐字节不变）、提示词 token ↔ 代码输出的契约校验 |

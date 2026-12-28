@@ -1329,6 +1329,14 @@ video:
   max_buffer_frames: 600
   # 是否跑视觉分析（逐帧人物/人脸/说话信息）：关闭则只录制视频、不产出结构化 JSON
   analyze: true
+  # 主动回应：依赖视频帧流和服务端人物检测；默认关闭
+  proactive:
+    enable: false
+    check_interval_seconds: 2
+    min_cooldown_seconds: 2
+    max_cooldown_seconds: 600
+    # 模型判断失败时的重试间隔，避免每个检查周期重复请求
+    error_retry_seconds: 60
   # 启动时后台预加载视觉模型（YOLOv8n + InsightFace buffalo_l，实测约 12s、常驻约 620MB）。
   # 模型是进程级单例，只加载一次由所有连接共享：
   #   true  = 启动后台线程预热，服务启动时间不变，首个连接秒开；

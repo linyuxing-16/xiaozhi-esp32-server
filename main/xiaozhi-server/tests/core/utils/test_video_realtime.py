@@ -41,6 +41,13 @@ class CountingDetector:
         return [Detection(100, 60, 180, 220, score=0.9)]
 
 
+class EmptyDetector:
+    name = "empty"
+
+    def detect(self, image):
+        return []
+
+
 class FakeRecognizer:
     enabled = True
 
@@ -188,6 +195,27 @@ def test_round_never_runs_detection_for_skipped_frames(workdir):
     assert detector.calls == baseline
     assert round_.policy_stats()["skipped_frames"] == 5
     pipeline.close()
+
+
+def test_round_exposes_fresh_presence_from_real_detection_only(workdir):
+    config = PipelineConfig(fps=10, annotate=False)
+    config.scheduler = SchedulerConfig(min_gap_frames=1, max_skip_frames=3)
+    pipeline = _pipeline(workdir, CountingDetector())
+    round_ = RealtimeRound(config, pipeline=pipeline)
+
+    round_.process(_frames(1)[0])
+
+    assert round_.presence_snapshot(max_age_seconds=30) is True
+    assert round_.presence_snapshot(
+        max_age_seconds=1, now=time.monotonic() + 2
+    ) is None
+    pipeline.close()
+
+    empty_pipeline = _pipeline(workdir, EmptyDetector())
+    empty_round = RealtimeRound(config, pipeline=empty_pipeline)
+    empty_round.process(_frames(1)[0])
+    assert empty_round.presence_snapshot(max_age_seconds=30) is False
+    empty_pipeline.close()
 
 
 # ---------------------------------------------------------------- 线程层

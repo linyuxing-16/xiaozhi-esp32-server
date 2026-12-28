@@ -76,6 +76,9 @@ class RealtimeRound:
         # 统计：真的跑过检测 / 被测速逻辑跳过的帧数
         self.processed = 0
         self.skipped = 0
+        self._presence_lock = threading.Lock()
+        self._latest_person_present: Optional[bool] = None
+        self._last_presence_detection_at: Optional[float] = None
 
     # ------------------------------------------------------------ 输入
     def feed_skipped(self, frames: Sequence[VideoFrame], span: Optional[str] = None) -> None:
@@ -138,6 +141,11 @@ class RealtimeRound:
         objects = self._analyze_frame(image, frame, plan)
         if plan.run_detect:
             self.processed += 1
+            with self._presence_lock:
+                self._latest_person_present = any(
+                    person.get("detected") is True for person in objects
+                )
+                self._last_presence_detection_at = time.monotonic()
         else:
             self.skipped += 1
         self._records.append(
@@ -187,6 +195,17 @@ class RealtimeRound:
 
     def policy_stats(self) -> dict:
         return self.policy.stats()
+
+    def presence_snapshot(
+        self, max_age_seconds: float, now: Optional[float] = None
+    ) -> Optional[bool]:
+        """Return the most recent actual detection, or None when it is stale."""
+        current_time = time.monotonic() if now is None else float(now)
+        with self._presence_lock:
+            detected_at = self._last_presence_detection_at
+            if detected_at is None or current_time - detected_at > max_age_seconds:
+                return None
+            return self._latest_person_present
 
 
 # 直接复用 VideoPipeline 的私有单帧实现与状态构造，保证"实时"和"离线重放"
@@ -364,6 +383,11 @@ class RealtimeVideoWorker:
     # ------------------------------------------------------------ 输出
     def snapshot(self) -> List[dict]:
         return self.round.snapshot()
+
+    def presence_snapshot(
+        self, max_age_seconds: float, now: Optional[float] = None
+    ) -> Optional[bool]:
+        return self.round.presence_snapshot(max_age_seconds, now=now)
 
     def records_for(self, span: Optional[str]) -> List[dict]:
         return self.round.records_for(span)

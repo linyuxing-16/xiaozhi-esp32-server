@@ -68,8 +68,15 @@ async def handleHelloMessage(conn: "ConnectionHandler", msg_json):
             "transport": "binary",
             "frame_type": 2,
             "format": "jpeg",
+            "proactive_presence": bool(
+                video_session.proactive_enabled
+                and features
+                and features.get("video")
+            ),
         }
-        conn.logger.bind(tag=TAG).info("服务端已开启视频能力，hello 中已声明 features.video")
+        conn.logger.bind(tag=TAG).info(
+            "服务端已开启视频能力，hello 中已声明 features.video"
+        )
 
     await conn.websocket.send(json.dumps(conn.welcome_msg))
 

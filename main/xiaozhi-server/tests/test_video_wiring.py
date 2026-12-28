@@ -20,6 +20,7 @@ from core.utils.video.frames import build_video_frame
 class FakeSession:
     def __init__(self):
         self.enabled = True
+        self.proactive_enabled = False
         self.fps = 10
         self.frames = []
         self.pcm = []
@@ -140,13 +141,34 @@ async def test_hello_declares_video_feature_when_enabled():
         conn.websocket.sent.append(payload)
 
     conn.websocket.send = _send
-    await helloHandle.handleHelloMessage(conn, {})
+    await helloHandle.handleHelloMessage(conn, {"features": {"video": True}})
     assert conn.websocket.sent, "hello 应发送 welcome 消息"
     import json
 
     payload = json.loads(conn.websocket.sent[-1])
     assert payload["features"]["video"]["enable"] is True
     assert payload["features"]["video"]["frame_type"] == 2
+    assert payload["features"]["video"]["proactive_presence"] is False
+
+
+@pytest.mark.asyncio
+async def test_hello_enables_idle_presence_only_when_server_proactive_is_enabled():
+    session = FakeSession()
+    session.proactive_enabled = True
+    conn = _fake_conn(session)
+    conn.features = {"video": True}
+    conn.audio_format = "opus"
+
+    async def _send(payload):
+        conn.websocket.sent.append(payload)
+
+    conn.websocket.send = _send
+    await helloHandle.handleHelloMessage(conn, {"features": {"video": True}})
+
+    import json
+
+    payload = json.loads(conn.websocket.sent[-1])
+    assert payload["features"]["video"]["proactive_presence"] is True
 
 
 @pytest.mark.asyncio
@@ -163,6 +185,34 @@ async def test_hello_has_no_video_feature_when_disabled():
 
     payload = json.loads(conn.websocket.sent[-1])
     assert "video" not in (payload.get("features") or {})
+
+
+@pytest.mark.asyncio
+async def test_idle_video_frames_keep_proactive_connection_alive():
+    import asyncio
+    import time
+
+    from core.connection import ConnectionHandler
+
+    class PresenceSession(FakeSession):
+        def push_frame_bytes(self, message):
+            return True
+
+    session = PresenceSession()
+    session.proactive_enabled = True
+    bind_event = asyncio.Event()
+    bind_event.set()
+    conn = SimpleNamespace(
+        bind_completed_event=bind_event,
+        need_bind=False,
+        video_session=session,
+        last_activity_time=0,
+    )
+    started = time.time() * 1000
+
+    await ConnectionHandler._route_message(conn, b"\x02" + b"\x00" * 10)
+
+    assert conn.last_activity_time >= started
 
 
 def test_put_round_messages_orders_tts_before_user():

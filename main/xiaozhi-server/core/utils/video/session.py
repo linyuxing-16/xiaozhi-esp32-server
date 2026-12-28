@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import threading
 import time
@@ -150,6 +151,36 @@ class VideoSession:
         self.fps = int(video_config.get("fps", 10))
         self.max_frames = int(video_config.get("max_buffer_frames", 600))
         self.analyze = bool(video_config.get("analyze", True))
+        proactive_config = dict(video_config.get("proactive") or {})
+        self.proactive_enabled = bool(proactive_config.get("enable", False))
+        self.proactive_check_interval_seconds = float(
+            proactive_config.get("check_interval_seconds", 2)
+        )
+        self.proactive_min_cooldown_seconds = int(
+            proactive_config.get("min_cooldown_seconds", 2)
+        )
+        self.proactive_max_cooldown_seconds = int(
+            proactive_config.get("max_cooldown_seconds", 600)
+        )
+        self.proactive_error_retry_seconds = int(
+            proactive_config.get("error_retry_seconds", 60)
+        )
+        if (
+            not math.isfinite(self.proactive_check_interval_seconds)
+            or self.proactive_check_interval_seconds <= 0
+        ):
+            raise ValueError("video.proactive.check_interval_seconds must be positive")
+        if (
+            self.proactive_min_cooldown_seconds < 2
+            or self.proactive_max_cooldown_seconds > 600
+            or self.proactive_min_cooldown_seconds
+            > self.proactive_max_cooldown_seconds
+        ):
+            raise ValueError(
+                "video.proactive cooldown bounds must be within 2 to 600 seconds"
+            )
+        if self.proactive_error_retry_seconds < 2:
+            raise ValueError("video.proactive.error_retry_seconds must be at least 2")
         # 单段最长时长（毫秒）：超过后自动切段（事前约束，不做发送时体积拦截）
         self.max_segment_ms = max(1000, int(video_config.get("max_segment_ms", 60000)))
         # 短视频兜底：实测上游网关（minimax-m3）对 <0.6s 的 mp4 会回 400
@@ -199,6 +230,17 @@ class VideoSession:
                 logger.bind(tag=TAG).warning(
                     "[video] 缺少 ffmpeg：视频只能保留结构化分析，无法封装 mp4"
                 )
+            if self.proactive_enabled:
+                if not self.analyze:
+                    self.proactive_enabled = False
+                    logger.bind(tag=TAG).warning(
+                        "[video] 主动回应需要 video.analyze=true，当前功能已停用"
+                    )
+                elif not caps.can_detect_person or not caps.cv2:
+                    self.proactive_enabled = False
+                    logger.bind(tag=TAG).warning(
+                        "[video] 人物检测能力不可用，主动回应功能已停用"
+                    )
 
     # ------------------------------------------------------------ 采集入口
     def push_frame_bytes(self, message: bytes, timestamp_ms: Optional[int] = None) -> bool:
@@ -243,6 +285,17 @@ class VideoSession:
             cutoff = newest - 5 * 60 * 1000
             if self._pcm and self._pcm[0].timestamp_ms < cutoff:
                 self._pcm = [f for f in self._pcm if f.timestamp_ms >= cutoff]
+
+    def person_present(self) -> Optional[bool]:
+        """Return the latest fresh person-detection result for proactive checks."""
+        if not self.proactive_enabled:
+            return None
+        worker = self._worker
+        if worker is None or worker.degraded or not worker.is_alive():
+            return None
+        return worker.presence_snapshot(
+            max_age_seconds=self.proactive_check_interval_seconds * 2.5
+        )
 
     # ------------------------------------------------------------ 区间打点
     def on_user_speech_start(self, timestamp_ms: Optional[int] = None) -> None:

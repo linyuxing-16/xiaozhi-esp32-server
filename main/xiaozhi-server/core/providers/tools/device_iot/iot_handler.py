@@ -80,6 +80,11 @@ async def handleIotStatus(conn: "ConnectionHandler", states):
                                 break
                             else:
                                 property_item["value"] = v
+                                if not hasattr(conn, "iot_states"):
+                                    conn.iot_states = {}
+                                conn.iot_states.setdefault(key, {})[
+                                    property_item["name"]
+                                ] = v
                                 logger.bind(tag=TAG).info(
                                     f"物联网状态更新: {key} , {property_item['name']} = {v}"
                                 )
